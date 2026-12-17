@@ -303,7 +303,15 @@ async def on_edited_business_message(message: Message, bot: Bot) -> None:
     if owner_id is not None and sender_id == owner_id:
         return
 
-    old_text = html.escape((old_data or {}).get("text") or "[текст не был сохранён до изменения]")
+    raw_old_text = (old_data or {}).get("text")
+    if raw_old_text:
+        old_text = html.escape(raw_old_text)
+    elif message.reply_to_message and (message.reply_to_message.text or message.reply_to_message.caption):
+        replied_text = message.reply_to_message.text or message.reply_to_message.caption or ""
+        old_text = f"<i>[Ответ на: {html.escape(replied_text)}]</i>"
+    else:
+        old_text = "<i>[исходный текст не был в кеше до изменения]</i>"
+
     new_text = html.escape(new_data.get("text") or "[пусто]")
 
     header = format_user_header(

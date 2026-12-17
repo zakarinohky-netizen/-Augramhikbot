@@ -336,6 +336,8 @@ async def on_deleted_business_messages(deleted: BusinessMessagesDeleted, bot: Bo
     if not conn_id or chat_id is None:
         return
 
+    owner_id = await resolve_owner_id(bot, conn_id)
+
     chat_title = deleted.chat.title or (
         " ".join(p for p in [deleted.chat.first_name or "", deleted.chat.last_name or ""] if p).strip()
         if deleted.chat.type == "private"

@@ -60,7 +60,6 @@ connections: dict[str, dict] = load_json(CONNECTIONS_FILE, {})
 # Кеш сообщений: key = f"{business_connection_id}:{chat_id}:{message_id}" -> dict
 messages_cache: dict[str, dict] = load_json(STORAGE_FILE, {})
 
-# Подпись бота внизу уведомления (можно задать через переменную окружения BOT_SIGNATURE или оставить пустой — тогда подставится @username бота)
 BOT_SIGNATURE = os.getenv("BOT_SIGNATURE", "").strip()
 bot_username_cache: str = ""
 
@@ -74,9 +73,6 @@ def format_user_header(
     sender_full_name: str,
     sender_username: str | None,
 ) -> str:
-    """Формирует заголовок со ссылкой на аккаунт в формате:
-    @username (Имя) (@username) [id]
-    """
     safe_name = html.escape(sender_full_name or "Неизвестный")
     if sender_username:
         safe_un = html.escape(sender_username)
@@ -103,7 +99,6 @@ def extract_message_payload(msg: Message) -> dict:
     if msg.photo:
         media_type = "photo"
         file_id = msg.photo[-1].file_id
-        # Одноразовые фото (self-destruct / view once) обычно имеют has_media_spoiler или специальный флаг
         if getattr(msg, "has_media_spoiler", False):
             media_type = "spoiler_photo"
     elif msg.video:
@@ -174,15 +169,41 @@ def get_footer() -> str:
     return ""
 
 
-async def send_to_owner(bot: Bot, conn_id: str, text: str, media_type: str | None = None, file_id: str | None = None) -> None:
+async def resolve_owner_id(bot: Bot, conn_id: str) -> int | None:
+    """Возвращает user_id владельца бизнес-подключения.
+    Если его нет в локальном кеше (например, после перезапуска Railway),
+    запрашивает актуальные данные напрямую у Telegram API.
+    """
     conn_info = connections.get(conn_id)
-    if not conn_info:
-        logger.warning(f"Нет данных о бизнес-подключении {conn_id}, уведомление не отправлено.")
-        return
+    if conn_info and conn_info.get("user_id"):
+        return conn_info["user_id"]
 
-    owner_id = conn_info.get("user_id")
+    try:
+        bc = await bot.get_business_connection(business_connection_id=conn_id)
+        if bc and bc.user:
+            connections[conn_id] = {
+                "user_id": bc.user.id,
+                "can_reply": bool(bc.can_reply),
+            }
+            save_json(CONNECTIONS_FILE, connections)
+            logger.info(f"Восстановлено подключение {conn_id} для user_id={bc.user.id}")
+            return bc.user.id
+    except Exception as e:
+        logger.error(f"Не удалось получить business_connection {conn_id}: {e}")
+
+    return None
+
+
+async def send_to_owner(
+    bot: Bot,
+    conn_id: str,
+    text: str,
+    media_type: str | None = None,
+    file_id: str | None = None,
+) -> None:
+    owner_id = await resolve_owner_id(bot, conn_id)
     if not owner_id:
-        logger.warning(f"Не найден user_id владельца для подключения {conn_id}")
+        logger.warning(f"Не найден user_id владельца для подключения {conn_id}, уведомление не отправлено.")
         return
 
     try:
@@ -253,10 +274,8 @@ async def on_business_message(message: Message, bot: Bot) -> None:
     if not conn_id or not message.chat:
         return
 
-    # Если подключение ещё не записано, но в сообщении есть данные — пробуем сохранить
-    if conn_id not in connections and message.from_user:
-        # В business_message from_user — это автор сообщения, а владелец бизнес-аккаунта связан через business_connection
-        logger.info(f"Получено business_message для conn_id={conn_id}, chat_id={message.chat.id}, msg_id={message.message_id}")
+    # Сразу убеждаемся, что владелец подключения сохранён
+    await resolve_owner_id(bot, conn_id)
 
     payload = extract_message_payload(message)
     key = make_msg_key(conn_id, message.chat.id, message.message_id)
@@ -274,7 +293,6 @@ async def on_edited_business_message(message: Message, bot: Bot) -> None:
     old_data = messages_cache.get(key)
     new_data = extract_message_payload(message)
 
-    # Обновляем кеш новой версией
     messages_cache[key] = new_data
     save_json(STORAGE_FILE, messages_cache)
 

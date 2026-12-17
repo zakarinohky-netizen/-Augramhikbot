@@ -289,12 +289,19 @@ async def on_edited_business_message(message: Message, bot: Bot) -> None:
     if not conn_id or not message.chat:
         return
 
+    owner_id = await resolve_owner_id(bot, conn_id)
+    sender_id = message.from_user.id if message.from_user else None
+
     key = make_msg_key(conn_id, message.chat.id, message.message_id)
     old_data = messages_cache.get(key)
     new_data = extract_message_payload(message)
 
     messages_cache[key] = new_data
     save_json(STORAGE_FILE, messages_cache)
+
+    # Не отправляем уведомление, если сообщение отредактировал сам владелец аккаунта
+    if owner_id is not None and sender_id == owner_id:
+        return
 
     old_text = html.escape((old_data or {}).get("text") or "[текст не был сохранён до изменения]")
     new_text = html.escape(new_data.get("text") or "[пусто]")
@@ -343,9 +350,14 @@ async def on_deleted_business_messages(deleted: BusinessMessagesDeleted, bot: Bo
             text = cached.get("text") or ""
             media_type = cached.get("media_type")
             file_id = cached.get("file_id")
+            sender_id = cached.get("sender_id")
+
+            # Не отправляем уведомление, если удалил сам владелец аккаунта
+            if owner_id is not None and sender_id == owner_id:
+                continue
 
             header = format_user_header(
-                sender_id=cached.get("sender_id"),
+                sender_id=sender_id,
                 sender_full_name=cached.get("sender_full_name") or cached.get("sender_name") or "Неизвестный",
                 sender_username=cached.get("sender_username"),
             )

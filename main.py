@@ -3,7 +3,10 @@ import html
 import json
 import logging
 import os
+import threading
+import uuid
 from datetime import datetime
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 from aiogram import Bot, Dispatcher, F
@@ -14,6 +17,7 @@ from aiogram.types import (
     BusinessConnection,
     BusinessMessagesDeleted,
     CallbackQuery,
+    FSInputFile,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     KeyboardButton,
@@ -33,6 +37,9 @@ if not BOT_TOKEN:
 
 DATA_DIR = Path(os.getenv("DATA_DIR", "./data"))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
+MEDIA_DIR = DATA_DIR / "media"
+MEDIA_DIR.mkdir(parents=True, exist_ok=True)
+
 STORAGE_FILE = DATA_DIR / "business_cache.json"
 CONNECTIONS_FILE = DATA_DIR / "business_connections.json"
 LANGUAGES_FILE = DATA_DIR / "user_languages.json"
@@ -60,13 +67,9 @@ def save_json(path: Path, data: dict) -> None:
         logger.error(f"Не удалось сохранить {path}: {e}")
 
 
-# Хранилище бизнес-подключений: business_connection_id -> {"user_id": int, "can_reply": bool}
 connections: dict[str, dict] = load_json(CONNECTIONS_FILE, {})
-
-# Кеш сообщений: key = f"{business_connection_id}:{chat_id}:{message_id}" -> dict
 messages_cache: dict[str, dict] = load_json(STORAGE_FILE, {})
-
-# Языки пользователей: str(user_id) -> "ru" | "en" | "uk"
+notified_timed: dict[str, bool] = {}
 user_languages: dict[str, str] = load_json(LANGUAGES_FILE, {})
 
 SUPPORTED_LANGUAGES = ("ru", "en", "uk")
@@ -129,6 +132,10 @@ LOCALIZATION: dict[str, dict[str, object]] = {
         "chat_prefix": "Чат",
         "edited_action": "изменил(а) сообщение:",
         "deleted_action": "удалил(а) сообщение:",
+        "sent_at": "Отправлено",
+        "edited_at": "Изменено",
+        "deleted_at": "Удалено",
+        "timed_media_badge": "⏱ <b>Одноразовое / с таймером</b>",
         "old_not_cached": "<i>[исходный текст не был в кеше до изменения]</i>",
         "reply_prefix": "Ответ на",
         "empty_text": "[пусто]",
@@ -193,6 +200,10 @@ LOCALIZATION: dict[str, dict[str, object]] = {
         "chat_prefix": "Chat",
         "edited_action": "edited a message:",
         "deleted_action": "deleted a message:",
+        "sent_at": "Sent",
+        "edited_at": "Edited",
+        "deleted_at": "Deleted",
+        "timed_media_badge": "⏱ <b>View-once / self-destruct</b>",
         "old_not_cached": "<i>[original text was not cached before editing]</i>",
         "reply_prefix": "Reply to",
         "empty_text": "[empty]",
@@ -257,6 +268,10 @@ LOCALIZATION: dict[str, dict[str, object]] = {
         "chat_prefix": "Чат",
         "edited_action": "змінив(ла) повідомлення:",
         "deleted_action": "видалив(ла) повідомлення:",
+        "sent_at": "Надіслано",
+        "edited_at": "Змінено",
+        "deleted_at": "Видалено",
+        "timed_media_badge": "⏱ <b>Одноразове / з таймером</b>",
         "old_not_cached": "<i>[початковий текст не був у кеші до зміни]</i>",
         "reply_prefix": "Відповідь на",
         "empty_text": "[порожньо]",
@@ -353,15 +368,19 @@ def extract_message_payload(msg: Message) -> dict:
     text = msg.text or msg.caption or ""
     media_type = None
     file_id = None
+    is_timed = False
 
     if msg.photo:
         media_type = "photo"
         file_id = msg.photo[-1].file_id
         if getattr(msg, "has_media_spoiler", False):
             media_type = "spoiler_photo"
+            is_timed = True
     elif msg.video:
         media_type = "video"
         file_id = msg.video.file_id
+        if getattr(msg, "has_media_spoiler", False):
+            is_timed = True
     elif msg.voice:
         media_type = "voice"
         file_id = msg.voice.file_id
@@ -374,12 +393,19 @@ def extract_message_payload(msg: Message) -> dict:
     elif msg.document:
         media_type = "document"
         file_id = msg.document.file_id
+        if getattr(msg, "has_media_spoiler", False):
+            is_timed = True
     elif msg.sticker:
         media_type = "sticker"
         file_id = msg.sticker.file_id
     elif msg.animation:
         media_type = "animation"
         file_id = msg.animation.file_id
+        if getattr(msg, "has_media_spoiler", False):
+            is_timed = True
+
+    if getattr(msg, "has_protected_content", False):
+        is_timed = True
 
     sender_name = "Неизвестный"
     sender_full_name = "Неизвестный"
@@ -415,8 +441,19 @@ def extract_message_payload(msg: Message) -> dict:
         "text": text,
         "media_type": media_type,
         "file_id": file_id,
+        "is_timed": is_timed,
         "date": datetime.utcnow().isoformat(),
     }
+
+
+def format_timestamp(iso_str: str | None) -> str:
+    if not iso_str:
+        return datetime.utcnow().strftime("%d.%m.%Y %H:%M:%S")
+    try:
+        dt = datetime.fromisoformat(iso_str)
+        return dt.strftime("%d.%m.%Y %H:%M:%S")
+    except Exception:
+        return iso_str
 
 
 def get_footer() -> str:
@@ -428,10 +465,6 @@ def get_footer() -> str:
 
 
 async def resolve_owner_id(bot: Bot, conn_id: str) -> int | None:
-    """Возвращает user_id владельца бизнес-подключения.
-    Если его нет в локальном кеше (например, после перезапуска Railway),
-    запрашивает актуальные данные напрямую у Telegram API.
-    """
     conn_info = connections.get(conn_id)
     if conn_info and conn_info.get("user_id"):
         return conn_info["user_id"]
@@ -452,6 +485,20 @@ async def resolve_owner_id(bot: Bot, conn_id: str) -> int | None:
     return None
 
 
+async def download_telegram_file(bot: Bot, file_id: str) -> Path | None:
+    try:
+        tg_file = await bot.get_file(file_id)
+        ext = Path(tg_file.file_path).suffix if tg_file.file_path else ""
+        if not ext:
+            ext = ".bin"
+        dest = MEDIA_DIR / f"{uuid.uuid4().hex}{ext}"
+        await bot.download_file(tg_file.file_path, destination=dest)
+        return dest
+    except Exception as e:
+        logger.error(f"Не удалось скачать файл {file_id}: {e}")
+        return None
+
+
 async def send_to_owner(
     bot: Bot,
     conn_id: str,
@@ -466,10 +513,48 @@ async def send_to_owner(
 
     try:
         if media_type in ("photo", "spoiler_photo") and file_id:
-            await bot.send_photo(chat_id=owner_id, photo=file_id, caption=text[:1024] if text else None)
-        elif media_type == "video" and file_id:
-            await bot.send_video(chat_id=owner_id, video=file_id, caption=text[:1024] if text else None)
-        elif media_type == "voice" and file_id:
+            try:
+                await bot.send_photo(chat_id=owner_id, photo=file_id, caption=text[:1024] if text else None)
+                return
+            except Exception as e:
+                logger.warning(f"send_photo by file_id failed ({e}), downloading and resending")
+            local_path = await download_telegram_file(bot, file_id)
+            if local_path and local_path.exists():
+                try:
+                    await bot.send_photo(chat_id=owner_id, photo=FSInputFile(local_path), caption=text[:1024] if text else None)
+                    return
+                except Exception as e:
+                    logger.warning(f"send_photo from file failed ({e}), trying document")
+                try:
+                    await bot.send_document(chat_id=owner_id, document=FSInputFile(local_path), caption=text[:1024] if text else None)
+                    return
+                except Exception as e:
+                    logger.warning(f"send_document from file failed ({e})")
+            await bot.send_message(chat_id=owner_id, text=text)
+            return
+
+        if media_type == "video" and file_id:
+            try:
+                await bot.send_video(chat_id=owner_id, video=file_id, caption=text[:1024] if text else None)
+                return
+            except Exception as e:
+                logger.warning(f"send_video by file_id failed ({e}), downloading and resending")
+            local_path = await download_telegram_file(bot, file_id)
+            if local_path and local_path.exists():
+                try:
+                    await bot.send_video(chat_id=owner_id, video=FSInputFile(local_path), caption=text[:1024] if text else None)
+                    return
+                except Exception as e:
+                    logger.warning(f"send_video from file failed ({e}), trying document")
+                try:
+                    await bot.send_document(chat_id=owner_id, document=FSInputFile(local_path), caption=text[:1024] if text else None)
+                    return
+                except Exception as e:
+                    logger.warning(f"send_document from file failed ({e})")
+            await bot.send_message(chat_id=owner_id, text=text)
+            return
+
+        if media_type == "voice" and file_id:
             await bot.send_voice(chat_id=owner_id, voice=file_id, caption=text[:1024] if text else None)
         elif media_type == "audio" and file_id:
             await bot.send_audio(chat_id=owner_id, audio=file_id, caption=text[:1024] if text else None)
@@ -694,13 +779,105 @@ async def on_business_message(message: Message, bot: Bot) -> None:
     if not conn_id or not message.chat:
         return
 
-    # Сразу убеждаемся, что владелец подключения сохранён
-    await resolve_owner_id(bot, conn_id)
+    if message.reply_to_message:
+        r = message.reply_to_message
+        logger.info(
+            f"REPLY_DEBUG: reply_id={r.message_id}, "
+            f"content_type={r.content_type}, "
+            f"photo={bool(r.photo)}, video={bool(r.video)}, "
+            f"video_note={bool(r.video_note)}, document={bool(r.document)}, "
+            f"animation={bool(r.animation)}, "
+            f"ttl={getattr(r, 'ttl_seconds', None)}, "
+            f"view_once={getattr(r, 'view_once', None)}, "
+            f"has_media_spoiler={getattr(r, 'has_media_spoiler', None)}, "
+            f"has_protected_content={getattr(r, 'has_protected_content', None)}"
+        )
+
+    owner_id = await resolve_owner_id(bot, conn_id)
+    if owner_id is None:
+        return
+
+    sender_id = message.from_user.id if message.from_user else None
 
     payload = extract_message_payload(message)
     key = make_msg_key(conn_id, message.chat.id, message.message_id)
     messages_cache[key] = payload
     save_json(STORAGE_FILE, messages_cache)
+
+    if sender_id == owner_id and message.reply_to_message:
+        reply_msg = message.reply_to_message
+        reply_key = make_msg_key(conn_id, message.chat.id, reply_msg.message_id)
+        cached = messages_cache.get(reply_key)
+
+        reply_payload = extract_message_payload(reply_msg)
+        media_type = reply_payload.get("media_type") or (cached or {}).get("media_type")
+        file_id = reply_payload.get("file_id") or (cached or {}).get("file_id")
+        is_timed = bool(reply_payload.get("is_timed")) or bool((cached or {}).get("is_timed"))
+
+        if media_type and file_id:
+            owner_lang = get_user_lang(owner_id)
+            header = format_user_header(
+                sender_id=(cached or {}).get("sender_id") or reply_payload.get("sender_id"),
+                sender_full_name=(cached or {}).get("sender_full_name") or reply_payload.get("sender_full_name") or t(owner_lang, "unknown_sender"),
+                sender_username=(cached or {}).get("sender_username") or reply_payload.get("sender_username"),
+                unknown_label=t(owner_lang, "unknown_sender"),
+            )
+            sent_time = format_timestamp((cached or {}).get("date") or reply_payload.get("date"))
+            body = format_media_label(owner_lang, media_type)
+            timed_line = f"{t(owner_lang, 'timed_media_badge')}\n" if is_timed else ""
+
+            report = (
+                f"{header}\n"
+                f"{timed_line}"
+                f"🕒 {t(owner_lang, 'sent_at')}: <code>{sent_time}</code>\n\n"
+                f"<blockquote>{body}</blockquote>"
+                f"{get_footer()}"
+            )
+            await send_to_owner(
+                bot=bot,
+                conn_id=conn_id,
+                text=report,
+                media_type=media_type,
+                file_id=file_id,
+            )
+        return
+
+    if sender_id != owner_id:
+        is_timed = bool(payload.get("is_timed")) or bool(
+            getattr(message, "ttl_seconds", None) or getattr(message, "view_once", False)
+        )
+        if is_timed and not notified_timed.get(key):
+            notified_timed[key] = True
+            owner_lang = get_user_lang(owner_id)
+            text = payload.get("text") or ""
+            media_type = payload.get("media_type")
+            file_id = payload.get("file_id")
+            header = format_user_header(
+                sender_id=payload.get("sender_id"),
+                sender_full_name=payload.get("sender_full_name") or payload.get("sender_name") or t(owner_lang, "unknown_sender"),
+                sender_username=payload.get("sender_username"),
+                unknown_label=t(owner_lang, "unknown_sender"),
+            )
+            sent_time = format_timestamp(payload.get("date"))
+            body = html.escape(text) if text else (
+                format_media_label(owner_lang, media_type)
+                if media_type
+                else t(owner_lang, "content_unavailable")
+            )
+            report = (
+                f"{header}\n"
+                f"{t(owner_lang, 'timed_media_badge')}\n"
+                f"🕒 {t(owner_lang, 'sent_at')}: <code>{sent_time}</code>\n\n"
+                f"<blockquote>{body}</blockquote>"
+                f"{get_footer()}"
+            )
+            await send_to_owner(
+                bot=bot,
+                conn_id=conn_id,
+                text=report,
+                media_type=media_type,
+                file_id=file_id,
+            )
 
 
 @dp.edited_business_message()
@@ -720,7 +897,6 @@ async def on_edited_business_message(message: Message, bot: Bot) -> None:
     messages_cache[key] = new_data
     save_json(STORAGE_FILE, messages_cache)
 
-    # Не отправляем уведомление, если сообщение отредактировал сам владелец аккаунта
     if owner_id is not None and sender_id == owner_id:
         return
 
@@ -742,8 +918,15 @@ async def on_edited_business_message(message: Message, bot: Bot) -> None:
         unknown_label=t(owner_lang, "unknown_sender"),
     )
 
+    sent_time = format_timestamp((old_data or {}).get("date"))
+    edit_time = format_timestamp(new_data.get("date"))
+    timed_line = f"{t(owner_lang, 'timed_media_badge')}\n" if new_data.get("is_timed") else ""
+
     report = (
-        f"{header} {t(owner_lang, 'edited_action')}\n\n"
+        f"{header} {t(owner_lang, 'edited_action')}\n"
+        f"{timed_line}"
+        f"🕒 {t(owner_lang, 'sent_at')}: <code>{sent_time}</code>\n"
+        f"✏️ {t(owner_lang, 'edited_at')}: <code>{edit_time}</code>\n\n"
         f"Old:\n"
         f"<blockquote>{old_text}</blockquote>\n\n"
         f"New:\n"
@@ -785,7 +968,6 @@ async def on_deleted_business_messages(deleted: BusinessMessagesDeleted, bot: Bo
             file_id = cached.get("file_id")
             sender_id = cached.get("sender_id")
 
-            # Не отправляем уведомление, если удалил сам владелец аккаунта
             if owner_id is not None and sender_id == owner_id:
                 continue
 
@@ -801,8 +983,15 @@ async def on_deleted_business_messages(deleted: BusinessMessagesDeleted, bot: Bo
                 if media_type
                 else t(owner_lang, "content_unavailable")
             )
+            sent_time = format_timestamp(cached.get("date"))
+            delete_time = datetime.utcnow().strftime("%d.%m.%Y %H:%M:%S")
+            timed_line = f"{t(owner_lang, 'timed_media_badge')}\n" if cached.get("is_timed") else ""
+
             report = (
-                f"{header} {t(owner_lang, 'deleted_action')}\n\n"
+                f"{header} {t(owner_lang, 'deleted_action')}\n"
+                f"{timed_line}"
+                f"🕒 {t(owner_lang, 'sent_at')}: <code>{sent_time}</code>\n"
+                f"🗑 {t(owner_lang, 'deleted_at')}: <code>{delete_time}</code>\n\n"
                 f"<blockquote>{body}</blockquote>"
                 f"{get_footer()}"
             )
@@ -820,8 +1009,10 @@ async def on_deleted_business_messages(deleted: BusinessMessagesDeleted, bot: Bo
                 sender_username=deleted.chat.username if deleted.chat else None,
                 unknown_label=t(owner_lang, "unknown_sender"),
             )
+            delete_time = datetime.utcnow().strftime("%d.%m.%Y %H:%M:%S")
             report = (
-                f"{header} {t(owner_lang, 'deleted_action')}\n\n"
+                f"{header} {t(owner_lang, 'deleted_action')}\n"
+                f"🗑 {t(owner_lang, 'deleted_at')}: <code>{delete_time}</code>\n\n"
                 f"<blockquote>{t(owner_lang, 'deleted_not_cached', msg_id=msg_id)}</blockquote>"
                 f"{get_footer()}"
             )
@@ -830,8 +1021,26 @@ async def on_deleted_business_messages(deleted: BusinessMessagesDeleted, bot: Bo
     save_json(STORAGE_FILE, messages_cache)
 
 
+class HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"OK")
+
+    def log_message(self, format, *args):
+        pass
+
+
+def run_health_server() -> None:
+    port = int(os.getenv("PORT", "8080"))
+    server = HTTPServer(("0.0.0.0", port), HealthHandler)
+    server.serve_forever()
+
+
 async def main() -> None:
     global bot_username_cache
+    threading.Thread(target=run_health_server, daemon=True).start()
+
     bot = Bot(
         token=BOT_TOKEN,
         default=DefaultBotProperties(parse_mode=ParseMode.HTML),

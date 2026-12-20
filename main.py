@@ -18,9 +18,17 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.filters import Command
 from aiogram.types import (
-    BusinessConnection, BusinessMessagesDeleted, CallbackQuery, FSInputFile,
-    InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, LabeledPrice,
-    Message, PreCheckoutQuery, ReplyKeyboardMarkup,
+    BusinessConnection,
+    BusinessMessagesDeleted,
+    CallbackQuery,
+    FSInputFile,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    LabeledPrice,
+    Message,
+    PreCheckoutQuery,
+    ReplyKeyboardMarkup,
 )
 
 logging.basicConfig(
@@ -146,15 +154,12 @@ CREATE TABLE IF NOT EXISTS admin_audit (
 );
 """
 
-
 async def db():
     assert pool is not None
     return pool
 
-
 async def init_db():
     global pool
-
     pool = await asyncpg.create_pool(
         DB_URL,
         min_size=1,
@@ -163,12 +168,9 @@ async def init_db():
         ssl="require",
         statement_cache_size=0
     )
-
     async with pool.acquire() as con:
         await con.execute(DDL)
-
     log.info("Supabase PostgreSQL подключён")
-
 
 LANGS = ("ru", "en", "uk")
 
@@ -301,7 +303,6 @@ TEXT = {
     }
 }
 
-
 def norm_lang(code):
     if not code:
         return "ru"
@@ -310,22 +311,17 @@ def norm_lang(code):
         return code
     return "uk" if code == "ua" else "ru"
 
-
 def tr(lang, key, **kwargs):
     return TEXT.get(lang, TEXT["ru"]).get(
-        key,
-        TEXT["ru"].get(key, key)
+        key, TEXT["ru"].get(key, key)
     ).format(**kwargs)
-
 
 async def get_lang(uid: int, fallback=None):
     async with (await db()).acquire() as con:
         row = await con.fetchrow(
-            "SELECT language FROM users WHERE user_id=$1",
-            uid
+            "SELECT language FROM users WHERE user_id=$1", uid
         )
     return row["language"] if row else norm_lang(fallback)
-
 
 async def save_user(uid: int, lang: str):
     async with (await db()).acquire() as con:
@@ -336,10 +332,8 @@ async def save_user(uid: int, lang: str):
             ON CONFLICT(user_id)
             DO UPDATE SET language=EXCLUDED.language
             """,
-            uid,
-            lang
+            uid, lang
         )
-
 
 def main_keyboard(lang, uid=None):
     rows = [
@@ -348,17 +342,9 @@ def main_keyboard(lang, uid=None):
         [KeyboardButton(text=tr(lang, "sub"))],
         [KeyboardButton(text=tr(lang, "lang"))]
     ]
-
     if uid == OWNER_ID:
-        rows.append([
-            KeyboardButton(text=tr(lang, "admin"))
-        ])
-
-    return ReplyKeyboardMarkup(
-        keyboard=rows,
-        resize_keyboard=True
-    )
-
+        rows.append([KeyboardButton(text=tr(lang, "admin"))])
+    return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True)
 
 def lang_keyboard(current):
     names = {
@@ -366,58 +352,37 @@ def lang_keyboard(current):
         "en": "🇬🇧 English",
         "uk": "🇺🇦 Українська"
     }
-
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [
-                InlineKeyboardButton(
-                    text=("• " if x == current else "") + names[x],
-                    callback_data=f"lang:{x}"
-                )
-            ]
+            [InlineKeyboardButton(
+                text=("• " if x == current else "") + names[x],
+                callback_data=f"lang:{x}"
+            )]
             for x in LANGS
         ]
     )
 
-
 def admin_keyboard(lang):
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [
-                InlineKeyboardButton(
-                    text=tr(lang, "grant"),
-                    callback_data="owner:grant"
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text=tr(lang, "revoke"),
-                    callback_data="owner:revoke"
-                )
-            ]
+            [InlineKeyboardButton(text=tr(lang, "grant"), callback_data="owner:grant")],
+            [InlineKeyboardButton(text=tr(lang, "revoke"), callback_data="owner:revoke")]
         ]
     )
-
 
 async def access_status(uid: int):
     if uid == OWNER_ID or uid in ADMIN_IDS:
         return True, None, True
-
     async with (await db()).acquire() as con:
         row = await con.fetchrow(
-            "SELECT expires_at, eternal FROM subscriptions WHERE user_id=$1",
-            uid
+            "SELECT expires_at, eternal FROM subscriptions WHERE user_id=$1", uid
         )
-
     if not row:
         return False, None, False
-
     if row["eternal"]:
         return True, None, True
-
     exp = row["expires_at"]
     return bool(exp and exp > datetime.now(timezone.utc)), exp, False
-
 
 async def grant_paid(uid: int, expiry: datetime):
     async with (await db()).acquire() as con:
@@ -433,10 +398,8 @@ async def grant_paid(uid: int, expiry: datetime):
                 ),
                 updated_at=now()
             """,
-            uid,
-            expiry
+            uid, expiry
         )
-
 
 async def make_subscription_link(bot: Bot, uid: int):
     payload = f"sub30:{uid}:{uuid.uuid4().hex[:16]}"
@@ -446,48 +409,34 @@ async def make_subscription_link(bot: Bot, uid: int):
         payload=payload,
         provider_token="",
         currency="XTR",
-        prices=[
-            LabeledPrice(label="30 days access", amount=PRICE_STARS)
-        ],
+        prices=[LabeledPrice(label="30 days access", amount=PRICE_STARS)],
         subscription_period=SUBSCRIPTION_PERIOD
     )
-
 
 @dp.message(Command("subscribe"))
 async def subscribe_cmd(message: Message, bot: Bot):
     uid = message.from_user.id
     lang = await get_lang(uid, message.from_user.language_code)
     active, expiry, eternal = await access_status(uid)
-
     if eternal:
         await message.answer(tr(lang, "eternal"))
         return
-
     if active:
         await message.answer(
             tr(lang, "active", until=expiry.strftime("%d.%m.%Y %H:%M UTC"))
         )
         return
-
     try:
         link = await make_subscription_link(bot, uid)
         await message.answer(
             tr(lang, "sub_info", price=PRICE_STARS),
             reply_markup=InlineKeyboardMarkup(
-                inline_keyboard=[
-                    [
-                        InlineKeyboardButton(
-                            text="⭐ Оплатить / Pay",
-                            url=link
-                        )
-                    ]
-                ]
+                inline_keyboard=[[InlineKeyboardButton(text="⭐ Оплатить / Pay", url=link)]]
             )
         )
     except Exception:
         log.exception("Не удалось создать invoice link")
         await message.answer("Не удалось создать ссылку оплаты. Попробуйте позже.")
-
 
 @dp.pre_checkout_query()
 async def pre_checkout(q: PreCheckoutQuery, bot: Bot):
@@ -497,17 +446,14 @@ async def pre_checkout(q: PreCheckoutQuery, bot: Bot):
         and q.invoice_payload.startswith(f"sub30:{q.from_user.id}:")
     )
     await bot.answer_pre_checkout_query(
-        q.id,
-        ok=valid,
+        q.id, ok=valid,
         error_message=None if valid else "Invalid subscription invoice"
     )
-
 
 @dp.message(F.successful_payment)
 async def payment_success(message: Message):
     p = message.successful_payment
     uid = message.from_user.id
-
     if (
         p.currency != "XTR"
         or p.total_amount != PRICE_STARS
@@ -518,16 +464,12 @@ async def payment_success(message: Message):
         return
 
     exp_raw = getattr(p, "subscription_expiration_date", None)
-
     if exp_raw is None:
         exp = datetime.now(timezone.utc) + timedelta(days=30)
     elif isinstance(exp_raw, (int, float)):
         exp = datetime.fromtimestamp(exp_raw, tz=timezone.utc)
     else:
-        exp = (
-            exp_raw if exp_raw.tzinfo
-            else exp_raw.replace(tzinfo=timezone.utc)
-        )
+        exp = exp_raw if exp_raw.tzinfo else exp_raw.replace(tzinfo=timezone.utc)
 
     async with (await db()).acquire() as con:
         inserted = await con.fetchval(
@@ -540,31 +482,23 @@ async def payment_success(message: Message):
             ON CONFLICT(telegram_charge_id) DO NOTHING
             RETURNING telegram_charge_id
             """,
-            p.telegram_payment_charge_id,
-            uid,
-            p.total_amount,
-            p.currency,
+            p.telegram_payment_charge_id, uid, p.total_amount, p.currency,
             p.invoice_payload,
             bool(getattr(p, "is_recurring", False)),
             bool(getattr(p, "is_first_recurring", False)),
             exp
         )
-
     if not inserted:
         log.warning("Повторный successful_payment charge_id=%s", p.telegram_payment_charge_id)
         return
 
     await grant_paid(uid, exp)
     lang = await get_lang(uid, message.from_user.language_code)
-    await message.answer(
-        tr(lang, "paid", until=exp.strftime("%d.%m.%Y %H:%M UTC"))
-    )
-
+    await message.answer(tr(lang, "paid", until=exp.strftime("%d.%m.%Y %H:%M UTC")))
 
 @dp.message(Command("cancel_subscription"))
 async def cancel_subscription(message: Message, bot: Bot):
     uid = message.from_user.id
-
     async with (await db()).acquire() as con:
         row = await con.fetchrow(
             """
@@ -576,13 +510,10 @@ async def cancel_subscription(message: Message, bot: Bot):
             """,
             uid
         )
-
     lang = await get_lang(uid, message.from_user.language_code)
-
     if not row:
         await message.answer(tr(lang, "not_active"))
         return
-
     try:
         await bot.edit_user_star_subscription(
             user_id=uid,
@@ -594,60 +525,43 @@ async def cancel_subscription(message: Message, bot: Bot):
         log.exception("Не удалось отменить автопродление")
         await message.answer("Не удалось отменить автопродление. Попробуйте позже.")
 
-
 @dp.message(Command("admin"))
 async def admin_cmd(message: Message):
     if not message.from_user or message.from_user.id != OWNER_ID:
         await message.answer(tr("ru", "no_access"))
         return
-
     lang = await get_lang(OWNER_ID, message.from_user.language_code)
-    await message.answer(
-        tr(lang, "admin_title"),
-        reply_markup=admin_keyboard(lang)
-    )
-
+    await message.answer(tr(lang, "admin_title"), reply_markup=admin_keyboard(lang))
 
 @dp.callback_query(F.data.startswith("owner:"))
 async def owner_action(callback: CallbackQuery):
     if callback.from_user.id != OWNER_ID:
         await callback.answer(tr("ru", "no_access"), show_alert=True)
         return
-
     action = callback.data.split(":", 1)[1]
     if action not in ("grant", "revoke"):
         await callback.answer()
         return
-
     admin_pending[OWNER_ID] = action
     lang = await get_lang(OWNER_ID, callback.from_user.language_code)
     await callback.message.answer(tr(lang, "enter_id"))
     await callback.answer()
 
-
 @dp.message(
     F.text,
-    lambda m: bool(
-        m.from_user
-        and m.from_user.id == OWNER_ID
-        and OWNER_ID in admin_pending
-    )
+    lambda m: bool(m.from_user and m.from_user.id == OWNER_ID and OWNER_ID in admin_pending)
 )
 async def owner_target_id(message: Message):
     action = admin_pending.pop(OWNER_ID, None)
     if not action:
         return
-
     raw = message.text.strip()
     lang = await get_lang(OWNER_ID, message.from_user.language_code)
-
     if not raw.isdigit() or int(raw) <= 0:
         admin_pending[OWNER_ID] = action
         await message.answer(tr(lang, "bad_id"))
         return
-
     target = int(raw)
-
     async with (await db()).acquire() as con:
         if action == "grant":
             await con.execute(
@@ -666,36 +580,23 @@ async def owner_target_id(message: Message):
                 target, OWNER_ID
             )
             await con.execute(
-                """
-                INSERT INTO admin_audit(actor_id,target_id,action)
-                VALUES($1,$2,'grant_eternal')
-                """,
+                "INSERT INTO admin_audit(actor_id,target_id,action) VALUES($1,$2,'grant_eternal')",
                 OWNER_ID, target
             )
         else:
             await con.execute(
                 """
                 UPDATE subscriptions
-                SET eternal=false,
-                    eternal_granted_by=NULL,
-                    eternal_granted_at=NULL,
-                    updated_at=now()
+                SET eternal=false, eternal_granted_by=NULL, eternal_granted_at=NULL, updated_at=now()
                 WHERE user_id=$1
                 """,
                 target
             )
             await con.execute(
-                """
-                INSERT INTO admin_audit(actor_id,target_id,action)
-                VALUES($1,$2,'revoke_eternal')
-                """,
+                "INSERT INTO admin_audit(actor_id,target_id,action) VALUES($1,$2,'revoke_eternal')",
                 OWNER_ID, target
             )
-
-    await message.answer(
-        tr(lang, "granted" if action == "grant" else "revoked", uid=target)
-    )
-
+    await message.answer(tr(lang, "granted" if action == "grant" else "revoked", uid=target))
 
 @dp.message(Command("cancel"))
 async def cancel_pending(message: Message):
@@ -703,6 +604,31 @@ async def cancel_pending(message: Message):
         admin_pending.pop(OWNER_ID, None)
         await message.answer(tr(await get_lang(OWNER_ID), "cancel"))
 
+@dp.message(Command("status"))
+async def status_cmd(message: Message):
+    if not message.from_user or message.from_user.id != OWNER_ID:
+        return
+    async with (await db()).acquire() as con:
+        rows = await con.fetch(
+            """
+            SELECT connection_id, user_id, is_enabled, can_reply, updated_at
+            FROM business_connections
+            ORDER BY updated_at DESC
+            LIMIT 20
+            """
+        )
+    if not rows:
+        await message.answer("Нет сохранённых Business Connection.")
+        return
+    lines = ["<b>Business connections:</b>\n"]
+    for r in rows:
+        lines.append(
+            f"• <code>{r['connection_id']}</code>\n"
+            f"  user=<code>{r['user_id']}</code> "
+            f"enabled={r['is_enabled']} can_reply={r['can_reply']}\n"
+            f"  updated={r['updated_at']}"
+        )
+    await message.answer("\n".join(lines))
 
 def media_from_message(msg: Message):
     if msg.photo:
@@ -723,18 +649,14 @@ def media_from_message(msg: Message):
         return "animation", msg.animation.file_id, "video/mp4"
     return None, None, None
 
-
 async def upload_media(bot, file_id, mime, conn_id, chat_id, message_id):
     tg_file = await bot.get_file(file_id)
     if not tg_file.file_path:
         return None, None
-
     suffix = Path(tg_file.file_path).suffix or ".bin"
     key = f"business/{conn_id}/{chat_id}/{message_id}/{uuid.uuid4().hex}{suffix}"
-
     with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
         tmp_path = Path(tmp.name)
-
     try:
         await bot.download_file(tg_file.file_path, destination=tmp_path)
         size = tmp_path.stat().st_size
@@ -743,10 +665,7 @@ async def upload_media(bot, file_id, mime, conn_id, chat_id, message_id):
             str(tmp_path),
             R2_BUCKET_NAME,
             key,
-            ExtraArgs={
-                "ContentType": mime,
-                "Metadata": {"retention-days": str(RETENTION_DAYS)}
-            }
+            ExtraArgs={"ContentType": mime, "Metadata": {"retention-days": str(RETENTION_DAYS)}}
         )
         return key, size
     except Exception:
@@ -754,7 +673,6 @@ async def upload_media(bot, file_id, mime, conn_id, chat_id, message_id):
         return None, None
     finally:
         tmp_path.unlink(missing_ok=True)
-
 
 async def save_payload(conn_id: str, msg: Message, bot: Bot):
     payload = {
@@ -766,32 +684,21 @@ async def save_payload(conn_id: str, msg: Message, bot: Bot):
         "sender_username": msg.from_user.username if msg.from_user else None,
         "text": msg.text or msg.caption or "",
         "date": (msg.date or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat(),
-        "is_timed": bool(
-            getattr(msg, "ttl_seconds", None)
-            or getattr(msg, "view_once", False)
-        ),
+        "is_timed": bool(getattr(msg, "ttl_seconds", None) or getattr(msg, "view_once", False)),
         "has_media_spoiler": bool(getattr(msg, "has_media_spoiler", False)),
         "has_protected_content": bool(getattr(msg, "has_protected_content", False))
     }
-
     mtype, fid, mime = media_from_message(msg)
     payload.update(media_type=mtype, file_id=fid)
-
     r2_key, size = None, None
     if fid:
-        r2_key, size = await upload_media(
-            bot, fid, mime, conn_id, msg.chat.id, msg.message_id
-        )
-
+        r2_key, size = await upload_media(bot, fid, mime, conn_id, msg.chat.id, msg.message_id)
     payload["r2_key"] = r2_key
     payload["file_size"] = size
-
     async with (await db()).acquire() as con:
         await con.execute(
             """
-            INSERT INTO message_cache(
-                connection_id,chat_id,message_id,payload,r2_key,expires_at
-            )
+            INSERT INTO message_cache(connection_id,chat_id,message_id,payload,r2_key,expires_at)
             VALUES($1,$2,$3,$4::jsonb,$5,now()+interval '90 days')
             ON CONFLICT(connection_id,chat_id,message_id)
             DO UPDATE SET
@@ -802,9 +709,7 @@ async def save_payload(conn_id: str, msg: Message, bot: Bot):
             conn_id, msg.chat.id, msg.message_id,
             json.dumps(payload, ensure_ascii=False), r2_key
         )
-
     return payload
-
 
 async def get_cached(conn_id, chat_id, message_id):
     async with (await db()).acquire() as con:
@@ -818,63 +723,44 @@ async def get_cached(conn_id, chat_id, message_id):
         )
     return dict(row["payload"]) if row else None
 
-
 async def resolve_owner(bot: Bot, conn_id: str):
     async with (await db()).acquire() as con:
         row = await con.fetchrow(
-            """
-            SELECT user_id FROM business_connections
-            WHERE connection_id=$1 AND is_enabled=true
-            """,
+            "SELECT user_id FROM business_connections WHERE connection_id=$1 AND is_enabled=true",
             conn_id
         )
-
     if row:
         return row["user_id"]
-
     try:
-        bc = await bot.get_business_connection(
-            business_connection_id=conn_id
-        )
+        bc = await bot.get_business_connection(business_connection_id=conn_id)
         if bc and bc.user:
             rights = getattr(bc, "rights", None)
-            can_reply = bool(rights and getattr(rights, "can_reply", False))
-
+            can_reply = bool(rights and getattr(rights, "can_reply", False)) if rights else bool(getattr(bc, "can_reply", False))
             async with (await db()).acquire() as con:
                 await con.execute(
                     """
-                    INSERT INTO business_connections(
-                        connection_id,user_id,can_reply,is_enabled
-                    )
+                    INSERT INTO business_connections(connection_id,user_id,can_reply,is_enabled)
                     VALUES($1,$2,$3,$4)
                     ON CONFLICT(connection_id)
-                    DO UPDATE SET
-                        user_id=$2,can_reply=$3,is_enabled=$4,updated_at=now()
+                    DO UPDATE SET user_id=$2, can_reply=$3, is_enabled=$4, updated_at=now()
                     """,
                     conn_id, bc.user.id, can_reply, bool(bc.is_enabled)
                 )
             return bc.user.id
     except Exception:
-        log.exception("Cannot resolve business connection")
-
+        log.exception("Cannot resolve business connection %s", conn_id)
     return None
-
 
 def user_header(data, lang="ru"):
     name = html.escape(data.get("sender_full_name") or "Неизвестный")
     uid = data.get("sender_id")
     username = data.get("sender_username")
-
     if username:
         uname = html.escape(username)
-        return (
-            f'<a href="https://t.me/{uname}">@{uname}</a> '
-            f'({name})' + (f" [<code>{uid}</code>]" if uid else "")
-        )
+        return f'<a href="https://t.me/{uname}">@{uname}</a> ({name})' + (f" [<code>{uid}</code>]" if uid else "")
     if uid:
         return f'<a href="tg://user?id={uid}">{name}</a> [<code>{uid}</code>]'
     return name
-
 
 def footer():
     if BOT_SIGNATURE:
@@ -883,13 +769,11 @@ def footer():
         return f"\n\n@{html.escape(bot_username)}"
     return ""
 
-
 async def deliver(bot: Bot, owner_id: int, text: str, data=None):
     data = data or {}
     mtype = data.get("media_type")
     fid = data.get("file_id")
     caption = text[:1024] if text else None
-
     try:
         if fid and mtype == "photo":
             await bot.send_photo(owner_id, fid, caption=caption)
@@ -911,124 +795,87 @@ async def deliver(bot: Bot, owner_id: int, text: str, data=None):
             await bot.send_video_note(owner_id, fid)
         else:
             await bot.send_message(owner_id, text or "[Пустое сообщение]")
-
-        log.info("[BUSINESS DEBUG] Уведомление отправлено owner=%s", owner_id)
-
+        log.info("[BUSINESS] Уведомление отправлено owner=%s", owner_id)
     except Exception:
-        log.exception("[BUSINESS DEBUG] Ошибка отправки по file_id, пробую R2")
+        log.exception("[BUSINESS] Ошибка отправки по file_id, пробую R2")
         key = data.get("r2_key")
-
         if key:
             with tempfile.NamedTemporaryFile(delete=False) as tmp:
                 path = Path(tmp.name)
             try:
-                await asyncio.to_thread(
-                    s3.download_file, R2_BUCKET_NAME, key, str(path)
-                )
-                await bot.send_document(
-                    owner_id, FSInputFile(path), caption=caption
-                )
+                await asyncio.to_thread(s3.download_file, R2_BUCKET_NAME, key, str(path))
+                await bot.send_document(owner_id, FSInputFile(path), caption=caption)
                 return
             except Exception:
                 log.exception("Не удалось скачать объект из R2")
             finally:
                 path.unlink(missing_ok=True)
-
         try:
             await bot.send_message(owner_id, text or "[Медиа недоступно]")
         except Exception:
             log.exception("Не удалось отправить fallback-уведомление")
 
-
 async def allowed_owner(conn_id, bot):
-    log.info("[BUSINESS DEBUG] Проверяем подключение: %s", conn_id)
+    log.info("[BUSINESS] Проверяем подключение: %s", conn_id)
     uid = await resolve_owner(bot, conn_id)
-
     if not uid:
-        log.warning("[BUSINESS DEBUG] Не удалось определить владельца: %s", conn_id)
+        log.warning("[BUSINESS] Не удалось определить владельца: %s", conn_id)
         return None
-
     ok, expiry, eternal = await access_status(uid)
-    log.info(
-        "[BUSINESS DEBUG] owner=%s access=%s eternal=%s expiry=%s OWNER_ID=%s",
-        uid, ok, eternal, expiry, OWNER_ID
-    )
-
+    log.info("[BUSINESS] owner=%s access=%s eternal=%s expiry=%s", uid, ok, eternal, expiry)
     if not ok:
-        log.warning("[BUSINESS DEBUG] Доступ запрещён для владельца %s", uid)
+        log.warning("[BUSINESS] Доступ запрещён для владельца %s", uid)
         return None
-
     return uid
 
+# ===================== BUSINESS HANDLERS =====================
 
 @dp.business_connection()
 async def business_connection_handler(connection: BusinessConnection):
     log.info(
-        "[BUSINESS DEBUG] ПОЛУЧЕНО BUSINESS CONNECTION id=%s user=%s enabled=%s",
+        "[BUSINESS] ПОЛУЧЕНО BUSINESS CONNECTION id=%s user=%s enabled=%s",
         connection.id,
         connection.user.id if connection.user else None,
         connection.is_enabled
     )
-
     if not connection.user:
         return
-
     rights = getattr(connection, "rights", None)
-    can_reply = bool(rights and getattr(rights, "can_reply", False))
-
+    can_reply = bool(rights and getattr(rights, "can_reply", False)) if rights else bool(getattr(connection, "can_reply", False))
     async with (await db()).acquire() as con:
         await con.execute(
             """
-            INSERT INTO business_connections(
-                connection_id,user_id,can_reply,is_enabled
-            )
+            INSERT INTO business_connections(connection_id,user_id,can_reply,is_enabled)
             VALUES($1,$2,$3,$4)
             ON CONFLICT(connection_id)
-            DO UPDATE SET
-                user_id=$2,can_reply=$3,is_enabled=$4,updated_at=now()
+            DO UPDATE SET user_id=$2, can_reply=$3, is_enabled=$4, updated_at=now()
             """,
-            connection.id,
-            connection.user.id,
-            can_reply,
-            bool(connection.is_enabled)
+            connection.id, connection.user.id, can_reply, bool(connection.is_enabled)
         )
-
     log.info(
-        "[BUSINESS DEBUG] Business connection сохранён: user=%s enabled=%s can_reply=%s",
+        "[BUSINESS] Business connection сохранён: user=%s enabled=%s can_reply=%s",
         connection.user.id, connection.is_enabled, can_reply
     )
-
 
 @dp.business_message()
 async def business_message_handler(message: Message, bot: Bot):
     log.info(
-        "[BUSINESS DEBUG] BUSINESS MESSAGE chat=%s message=%s sender=%s connection=%s",
+        "[BUSINESS] BUSINESS MESSAGE chat=%s message=%s sender=%s connection=%s",
         message.chat.id if message.chat else None,
         message.message_id,
         message.from_user.id if message.from_user else None,
         message.business_connection_id
     )
-
     conn_id = message.business_connection_id
     if not conn_id or not message.chat:
-        log.warning("[BUSINESS DEBUG] В business_message нет connection_id или chat")
+        log.warning("[BUSINESS] В business_message нет connection_id или chat")
         return
-
     owner = await allowed_owner(conn_id, bot)
     if not owner:
-        log.warning("[BUSINESS DEBUG] Business message: owner не найден или нет доступа")
         return
-
     payload = await save_payload(conn_id, message, bot)
-
-    if (
-        message.from_user
-        and message.from_user.id == owner
-        and message.reply_to_message
-    ):
-        original = await get_cached(
-            conn_id, message.chat.id, message.reply_to_message.message_id
-        )
+    if message.from_user and message.from_user.id == owner and message.reply_to_message:
+        original = await get_cached(conn_id, message.chat.id, message.reply_to_message.message_id)
         if original:
             stamp = html.escape(original.get("date", ""))
             report = (
@@ -1039,89 +886,58 @@ async def business_message_handler(message: Message, bot: Bot):
             )
             await deliver(bot, owner, report, original)
         return
-
     if payload.get("is_timed") and payload.get("sender_id") != owner:
-        lang = await get_lang(owner)
         body = html.escape(payload.get("text") or "[Медиа]")
         report = (
-            f"{user_header(payload, lang)}\n"
+            f"{user_header(payload)}\n"
             f"⏱ <b>Одноразовое / с таймером</b>\n\n"
             f"<blockquote>{body}</blockquote>{footer()}"
         )
         await deliver(bot, owner, report, payload)
 
-
 @dp.edited_business_message()
 async def edited_business_message_handler(message: Message, bot: Bot):
     conn_id = message.business_connection_id
-
     log.info(
-        "[BUSINESS DEBUG] EDITED MESSAGE chat=%s message=%s sender=%s connection=%s",
+        "[BUSINESS] EDITED MESSAGE chat=%s message=%s sender=%s connection=%s",
         message.chat.id if message.chat else None,
         message.message_id,
         message.from_user.id if message.from_user else None,
         conn_id
     )
-
     if not conn_id or not message.chat:
-        log.warning("[BUSINESS DEBUG] Edited message без connection_id или chat")
         return
-
     owner = await allowed_owner(conn_id, bot)
     if not owner:
-        log.warning("[BUSINESS DEBUG] Edited message: owner не найден или нет доступа")
         return
-
     old = await get_cached(conn_id, message.chat.id, message.message_id)
-    log.info("[BUSINESS DEBUG] Старая версия в кеше: %s", bool(old))
-
     new = await save_payload(conn_id, message, bot)
-
     if new.get("sender_id") == owner:
-        log.info("[BUSINESS DEBUG] Пропуск: редактирование собственного сообщения владельца")
         return
-
-    old_text = html.escape(
-        (old or {}).get("text") or "[Исходная версия не была сохранена]"
-    )
+    old_text = html.escape((old or {}).get("text") or "[Исходная версия не была сохранена]")
     new_text = html.escape(new.get("text") or "[Пусто / медиа]")
-
     report = (
         f"{user_header(new)} изменил(а) сообщение:\n\n"
         f"Old:\n<blockquote>{old_text}</blockquote>\n\n"
         f"New:\n<blockquote>{new_text}</blockquote>{footer()}"
     )
-
-    log.info("[BUSINESS DEBUG] Отправляю уведомление об изменении owner=%s", owner)
     await deliver(bot, owner, report, new)
-    log.info("[BUSINESS DEBUG] Обработка edited_business_message завершена")
-
 
 @dp.deleted_business_messages()
-async def deleted_business_messages_handler(
-    deleted: BusinessMessagesDeleted,
-    bot: Bot
-):
+async def deleted_business_messages_handler(deleted: BusinessMessagesDeleted, bot: Bot):
     conn_id = deleted.business_connection_id
-
     log.info(
-        "[BUSINESS DEBUG] DELETED MESSAGE chat=%s ids=%s connection=%s",
+        "[BUSINESS] DELETED MESSAGE chat=%s ids=%s connection=%s",
         deleted.chat.id if deleted.chat else None,
         deleted.message_ids,
         conn_id
     )
-
     if not conn_id or not deleted.chat:
-        log.warning("[BUSINESS DEBUG] Deleted message без connection_id или chat")
         return
-
     owner = await allowed_owner(conn_id, bot)
     if not owner:
-        log.warning("[BUSINESS DEBUG] Deleted message: owner не найден или нет доступа")
         return
-
     lang = await get_lang(owner)
-
     async with (await db()).acquire() as con:
         for mid in deleted.message_ids:
             row = await con.fetchrow(
@@ -1131,26 +947,19 @@ async def deleted_business_messages_handler(
                 """,
                 conn_id, deleted.chat.id, mid
             )
-
             await con.execute(
-                """
-                DELETE FROM message_cache
-                WHERE connection_id=$1 AND chat_id=$2 AND message_id=$3
-                """,
+                "DELETE FROM message_cache WHERE connection_id=$1 AND chat_id=$2 AND message_id=$3",
                 conn_id, deleted.chat.id, mid
             )
-
             if not row:
                 await bot.send_message(
                     owner,
                     f"🗑 Сообщение удалено. ID: <code>{mid}</code> (не было в кеше).{footer()}"
                 )
                 continue
-
             data = dict(row["payload"])
             if data.get("sender_id") == owner:
                 continue
-
             report = (
                 f"{user_header(data, lang)} удалил(а) сообщение:\n"
                 f"🗑 <code>{datetime.now(timezone.utc).strftime('%d.%m.%Y %H:%M:%S UTC')}</code>\n\n"
@@ -1159,197 +968,145 @@ async def deleted_business_messages_handler(
             )
             await deliver(bot, owner, report, data)
 
+# ===================== USUAL HANDLERS =====================
 
 @dp.message(Command("start"))
 async def start(message: Message, bot: Bot):
     uid = message.from_user.id
     lang = await get_lang(uid, message.from_user.language_code)
     await save_user(uid, lang)
-
     text = tr(lang, "welcome")
     keyboard = main_keyboard(lang, uid)
-
     try:
         if WELCOME_PHOTO_URL:
-            await bot.send_photo(
-                message.chat.id,
-                WELCOME_PHOTO_URL,
-                caption=text,
-                reply_markup=keyboard
-            )
+            await bot.send_photo(message.chat.id, WELCOME_PHOTO_URL, caption=text, reply_markup=keyboard)
         else:
             await message.answer(text, reply_markup=keyboard)
     except Exception:
         await message.answer(text, reply_markup=keyboard)
 
-
 @dp.message(Command("language"))
 async def language_cmd(message: Message):
-    lang = await get_lang(
-        message.from_user.id,
-        message.from_user.language_code
-    )
-    await message.answer(
-        tr(lang, "choose"),
-        reply_markup=lang_keyboard(lang)
-    )
-
+    lang = await get_lang(message.from_user.id, message.from_user.language_code)
+    await message.answer(tr(lang, "choose"), reply_markup=lang_keyboard(lang))
 
 @dp.callback_query(F.data.startswith("lang:"))
 async def language_callback(callback: CallbackQuery):
     lang = callback.data.split(":", 1)[1]
     if lang not in LANGS:
         lang = "ru"
-
     await save_user(callback.from_user.id, lang)
     await callback.answer(tr(lang, "changed"))
-
     if callback.message:
         await callback.message.answer(
             tr(lang, "welcome"),
             reply_markup=main_keyboard(lang, callback.from_user.id)
         )
 
-
 @dp.message(Command("preview"))
 async def preview_cmd(message: Message, bot: Bot):
-    lang = await get_lang(
-        message.from_user.id,
-        message.from_user.language_code
-    )
-
+    lang = await get_lang(message.from_user.id, message.from_user.language_code)
     text = (
         "<b>Пример уведомления</b>\n\n"
         "При редактировании бот показывает старую и новую версии. "
         "При удалении — сохранённый текст или медиа."
     )
-
     if PREVIEW_PHOTO_URL:
         try:
             await bot.send_photo(
-                message.chat.id,
-                PREVIEW_PHOTO_URL,
-                caption=text,
+                message.chat.id, PREVIEW_PHOTO_URL, caption=text,
                 reply_markup=main_keyboard(lang, message.from_user.id)
             )
             return
         except Exception:
             pass
-
-    await message.answer(
-        text,
-        reply_markup=main_keyboard(lang, message.from_user.id)
-    )
-
+    await message.answer(text, reply_markup=main_keyboard(lang, message.from_user.id))
 
 @dp.message(F.text)
 async def menu_buttons(message: Message):
     if not message.from_user:
         return
-
-    lang = await get_lang(
-        message.from_user.id,
-        message.from_user.language_code
-    )
+    lang = await get_lang(message.from_user.id, message.from_user.language_code)
     value = message.text
-
     if value in [tr(x, "connect") for x in LANGS]:
         await message.answer(
             tr(lang, "connect_info", username=html.escape(bot_username)),
             reply_markup=main_keyboard(lang, message.from_user.id)
         )
-
     elif value in [tr(x, "how") for x in LANGS]:
-        await message.answer(
-            tr(lang, "how_info"),
-            reply_markup=main_keyboard(lang, message.from_user.id)
-        )
-
+        await message.answer(tr(lang, "how_info"), reply_markup=main_keyboard(lang, message.from_user.id))
     elif value in [tr(x, "lang") for x in LANGS]:
-        await message.answer(
-            tr(lang, "choose"),
-            reply_markup=lang_keyboard(lang)
-        )
-
+        await message.answer(tr(lang, "choose"), reply_markup=lang_keyboard(lang))
     elif value in [tr(x, "sub") for x in LANGS]:
-        await message.answer(
-            tr(lang, "sub_info", price=PRICE_STARS)
-        )
-
+        await message.answer(tr(lang, "sub_info", price=PRICE_STARS))
     elif value in [tr(x, "admin") for x in LANGS] and message.from_user.id == OWNER_ID:
-        await message.answer(
-            tr(lang, "admin_title"),
-            reply_markup=admin_keyboard(lang)
-        )
-
+        await message.answer(tr(lang, "admin_title"), reply_markup=admin_keyboard(lang))
 
 async def cleanup_loop():
     while True:
         try:
             async with (await db()).acquire() as con:
-                await con.execute(
-                    "DELETE FROM message_cache WHERE expires_at < now()"
-                )
+                await con.execute("DELETE FROM message_cache WHERE expires_at < now()")
             log.info("Expired message metadata cleaned")
         except Exception:
             log.exception("Cleanup failed")
-
         await asyncio.sleep(6 * 60 * 60)
-
 
 class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
         self.end_headers()
         self.wfile.write(b"OK")
-
     def log_message(self, fmt, *args):
         pass
 
-
 def run_health_server():
     port = int(os.getenv("PORT", "8080"))
-    ThreadingHTTPServer(
-        ("0.0.0.0", port),
-        HealthHandler
-    ).serve_forever()
-
+    ThreadingHTTPServer(("0.0.0.0", port), HealthHandler).serve_forever()
 
 async def main():
     global bot_username
-
-    Thread(
-        target=run_health_server,
-        daemon=True
-    ).start()
-
+    Thread(target=run_health_server, daemon=True).start()
     await init_db()
+    bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
 
-    bot = Bot(
-        BOT_TOKEN,
-        default=DefaultBotProperties(parse_mode=ParseMode.HTML)
-    )
+    # === КРИТИЧНО: удаляем webhook перед polling ===
+    try:
+        info = await bot.get_webhook_info()
+        log.info(
+            "Webhook info before start: url=%r pending=%s last_error=%s",
+            info.url, info.pending_update_count, info.last_error_message
+        )
+        if info.url:
+            log.warning("Обнаружен активный webhook — удаляю его")
+        await bot.delete_webhook(drop_pending_updates=False)
+        log.info("Webhook удалён (или его не было)")
+    except Exception:
+        log.exception("Не удалось проверить/удалить webhook")
 
     me = await bot.get_me()
     bot_username = me.username or ""
-
     log.info("Бот @%s запущен. OWNER_ID=%s", bot_username, OWNER_ID)
 
     cleanup = asyncio.create_task(cleanup_loop())
 
+    allowed = [
+        "message",
+        "callback_query",
+        "pre_checkout_query",
+        "business_connection",
+        "business_message",
+        "edited_business_message",
+        "deleted_business_messages",
+    ]
+    log.info("Запрашиваемые allowed_updates: %s", allowed)
+
     try:
         await dp.start_polling(
             bot,
-            allowed_updates=[
-                "message",
-                "callback_query",
-                "pre_checkout_query",
-                "business_connection",
-                "business_message",
-                "edited_business_message",
-                "deleted_business_messages"
-            ],
-            close_bot_session=True
+            allowed_updates=allowed,
+            close_bot_session=True,
+            handle_signals=True,
         )
     finally:
         cleanup.cancel()
@@ -1357,12 +1114,9 @@ async def main():
             await cleanup
         except asyncio.CancelledError:
             pass
-
         if pool:
             await pool.close()
-
         await bot.session.close()
-
 
 if __name__ == "__main__":
     asyncio.run(main())

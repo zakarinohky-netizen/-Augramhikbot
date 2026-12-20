@@ -40,6 +40,20 @@ if not BOT_TOKEN:
 SUBSCRIPTION_PRICE_STARS = 100
 SUBSCRIPTION_DAYS = 30
 
+FREE_ACCESS_IDS: set[int] = {
+    1038937784,
+    1066820630,
+    6213752603,
+    6716759681,
+    5511395813,
+    5201024953,
+    1778302202,
+    989052973,
+    1833186816,
+    7486824287,
+    8186302179,
+}
+
 DATA_DIR = Path(os.getenv("DATA_DIR", "./data"))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 MEDIA_DIR = DATA_DIR / "media"
@@ -81,6 +95,8 @@ subscriptions: dict[str, str] = load_json(SUBSCRIPTIONS_FILE, {})
 
 
 def is_subscribed(user_id: int) -> bool:
+    if user_id in FREE_ACCESS_IDS:
+        return True
     exp = subscriptions.get(str(user_id))
     if not exp:
         return False

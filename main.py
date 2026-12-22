@@ -12,6 +12,7 @@ from aiogram.filters import CommandStart, Command
 from aiogram.types import (
     Message,
     BusinessConnection,
+    BusinessMessagesDeleted,
     ReplyKeyboardMarkup,
     KeyboardButton,
 )
@@ -245,6 +246,19 @@ async def send_long(message, text):
         await message.answer(text[i:i + 3500])
 
 
+async def notify_user(bot, user_id, text):
+    try:
+        await bot.send_message(user_id, text)
+    except Exception as e:
+        logging.warning(
+            "Ошибка уведомления %s: %s",
+            user_id,
+            e,
+        )
+
+
+# ========== ГЛАВНОЕ МЕНЮ ==========
+
 @dp.message(CommandStart(), F.chat.type == "private")
 async def start(message: Message, state: FSMContext):
     await state.clear()
@@ -261,7 +275,7 @@ async def start(message: Message, state: FSMContext):
 
     await message.answer(
         "👁 Добро пожаловать!\n\n"
-        "Ваш персональный архив медиафайлов.\n\n"
+        "Ваш персональный Telegram-помощник.\n\n"
         f"{subscription_text(user_id)}\n\n"
         f"Ваш ID: {user_id}",
         reply_markup=main_keyboard(user_id),
@@ -286,6 +300,8 @@ async def back(message: Message, state: FSMContext):
     )
 
 
+# ========== АДМИН-ПАНЕЛЬ ==========
+
 @dp.message(Command("admin"))
 @dp.message(F.text == "👑 Админ-панель")
 async def admin_panel(
@@ -306,6 +322,8 @@ async def admin_panel(
         reply_markup=admin_keyboard,
     )
 
+
+# ========== ВЫДАЧА ПОДПИСКИ ==========
 
 @dp.message(F.text == "✅ Выдать подписку")
 async def grant_start(
@@ -373,6 +391,7 @@ async def finish_grant(
 
     if not user_id:
         await state.clear()
+
         await message.answer(
             "Начните выдачу подписки заново.",
             reply_markup=admin_keyboard,
@@ -410,17 +429,12 @@ async def finish_grant(
         reply_markup=admin_keyboard,
     )
 
-    try:
-        await bot.send_message(
-            user_id,
-            "🎉 Вам выдана подписка!\n\n"
-            + subscription_text(user_id),
-        )
-    except Exception:
-        await message.answer(
-            "Подписка сохранена, "
-            "но уведомление не доставлено."
-        )
+    await notify_user(
+        bot,
+        user_id,
+        "🎉 Вам выдана подписка!\n\n"
+        + subscription_text(user_id),
+    )
 
 
 @dp.message(AdminState.duration)
@@ -495,6 +509,8 @@ async def custom_days(
     )
 
 
+# ========== ОТЗЫВ ПОДПИСКИ ==========
+
 @dp.message(F.text == "❌ Забрать подписку")
 async def revoke_start(
     message: Message,
@@ -552,14 +568,14 @@ async def revoke(
         reply_markup=admin_keyboard,
     )
 
-    try:
-        await bot.send_message(
-            user_id,
-            "❌ Ваша подписка отключена.",
-        )
-    except Exception:
-        pass
+    await notify_user(
+        bot,
+        user_id,
+        "❌ Ваша подписка отключена.",
+    )
 
+
+# ========== СПИСОК ПОДПИСОК ==========
 
 @dp.message(F.text == "📋 Активные подписки")
 async def subscriptions(message: Message):
@@ -593,6 +609,8 @@ async def subscriptions(message: Message):
     await send_long(message, text)
 
 
+# ========== ПОЛЬЗОВАТЕЛИ ==========
+
 @dp.message(F.text == "👥 Пользователи")
 async def users(message: Message):
     if not is_admin(message):
@@ -621,6 +639,8 @@ async def users(message: Message):
     await send_long(message, text)
 
 
+# ========== СТАТИСТИКА ==========
+
 @dp.message(F.text == "📊 Статистика")
 async def statistics(message: Message):
     if not is_admin(message):
@@ -639,13 +659,21 @@ async def statistics(message: Message):
         "SELECT COUNT(*) FROM archive"
     ).fetchone()[0]
 
+    connections_count = db.execute("""
+        SELECT COUNT(*) FROM connections
+        WHERE enabled = 1
+    """).fetchone()[0]
+
     await message.answer(
         "📊 СТАТИСТИКА\n\n"
         f"👥 Пользователей: {users_count}\n"
         f"💎 Подписок: {subs_count}\n"
-        f"📁 Файлов: {files_count}"
+        f"📁 Файлов: {files_count}\n"
+        f"🔗 Business: {connections_count}"
     )
 
+
+# ========== БЛОКИРОВКА ==========
 
 @dp.message(F.text == "🚫 Заблокировать")
 async def block_start(
@@ -726,6 +754,8 @@ async def change_block(
     )
 
 
+# ========== РАССЫЛКА ==========
+
 @dp.message(F.text == "📢 Рассылка")
 async def broadcast_start(
     message: Message,
@@ -772,6 +802,7 @@ async def broadcast(
                 message.text,
             )
             sent += 1
+
         except Exception:
             failed += 1
 
@@ -784,6 +815,8 @@ async def broadcast(
         reply_markup=admin_keyboard,
     )
 
+
+# ========== МОЯ ПОДПИСКА ==========
 
 @dp.message(Command("subscription"))
 @dp.message(F.text == "💎 Моя подписка")
@@ -803,9 +836,12 @@ async def my_subscription(message: Message):
     )
 
 
+# ========== TELEGRAM BUSINESS ==========
+
 @dp.business_connection()
 async def business_connection(
     connection: BusinessConnection,
+    bot: Bot,
 ):
     user_id = connection.user.id
 
@@ -825,10 +861,53 @@ async def business_connection(
 
     db.commit()
 
-    logging.info(
-        "Business connection updated: %s",
-        connection.id,
-    )
+    if connection.is_enabled:
+        await notify_user(
+            bot,
+            user_id,
+            "✅ Telegram Business подключён!\n\n"
+            "Уведомления о событиях редактирования "
+            "и удаления сообщений доступны "
+            "при активной подписке.",
+        )
+    else:
+        await notify_user(
+            bot,
+            user_id,
+            "❌ Telegram Business отключён.",
+        )
+
+
+async def get_connection_owner(
+    connection_id,
+    bot: Bot,
+):
+    if not connection_id:
+        return None
+
+    try:
+        connection = await bot.get_business_connection(
+            business_connection_id=connection_id
+        )
+
+        if not connection.is_enabled:
+            return None
+
+        user_id = connection.user.id
+
+    except Exception as e:
+        logging.warning(
+            "Ошибка проверки Business: %s", e
+        )
+        return None
+
+    if is_blocked(user_id):
+        return None
+
+    if not has_subscription(user_id):
+        return None
+
+    return user_id
 
 
 @dp.message(F.text == "🔗 Подключить Business")
@@ -860,9 +939,66 @@ async def connect_business(
         "3. Откройте раздел чат-ботов.\n"
         f"4. Добавьте @{me.username}.\n"
         "5. Выберите разрешённые чаты.\n\n"
-        "Подключение регистрируется ботом."
+        "После подключения бот сможет "
+        "уведомлять о событиях изменения "
+        "и удаления сообщений."
     )
 
+
+# ========== ИЗМЕНЁННЫЕ СООБЩЕНИЯ ==========
+
+@dp.edited_business_message()
+async def business_edited(
+    message: Message,
+    bot: Bot,
+):
+    user_id = await get_connection_owner(
+        message.business_connection_id,
+        bot,
+    )
+
+    if not user_id:
+        return
+
+    if message.has_protected_content:
+        return
+
+    await notify_user(
+        bot,
+        user_id,
+        "✏️ СООБЩЕНИЕ ИЗМЕНЕНО\n\n"
+        "В подключённом Business-чате "
+        "было изменено сообщение.\n\n"
+        f"ID сообщения: {message.message_id}",
+    )
+
+
+# ========== УДАЛЁННЫЕ СООБЩЕНИЯ ==========
+
+@dp.deleted_business_messages()
+async def business_deleted(
+    event: BusinessMessagesDeleted,
+    bot: Bot,
+):
+    user_id = await get_connection_owner(
+        event.business_connection_id,
+        bot,
+    )
+
+    if not user_id:
+        return
+
+    await notify_user(
+        bot,
+        user_id,
+        "🗑 СООБЩЕНИЯ УДАЛЕНЫ\n\n"
+        "В подключённом Business-чате "
+        "произошло удаление сообщений.\n\n"
+        f"Количество: {len(event.message_ids)}",
+    )
+
+
+# ========== МЕДИАФАЙЛЫ ==========
 
 def get_media(message):
     if message.has_protected_content:
@@ -885,6 +1021,9 @@ def get_media(message):
 
     if message.document:
         return "document", message.document.file_id
+
+    if message.animation:
+        return "animation", message.animation.file_id
 
     return None
 
@@ -917,6 +1056,7 @@ async def send_media(
         "voice": bot.send_voice,
         "audio": bot.send_audio,
         "document": bot.send_document,
+        "animation": bot.send_animation,
     }
 
     method = methods.get(kind)
@@ -927,7 +1067,8 @@ async def send_media(
 
 @dp.message(
     F.photo | F.video | F.video_note |
-    F.voice | F.audio | F.document
+    F.voice | F.audio | F.document |
+    F.animation
 )
 async def save_media(message: Message):
     if not await check_access(message):
@@ -953,6 +1094,8 @@ async def save_media(message: Message):
         "✅ Файл сохранён в ваш личный архив."
     )
 
+
+# ========== ЛИЧНЫЙ АРХИВ ==========
 
 @dp.message(F.text == "📁 Мой архив")
 async def archive(
@@ -982,6 +1125,12 @@ async def archive(
     )
 
     for kind, file_id in rows:
+        if (
+            is_blocked(user_id)
+            or not has_subscription(user_id)
+        ):
+            break
+
         try:
             await send_media(
                 bot,
@@ -989,6 +1138,7 @@ async def archive(
                 kind,
                 file_id,
             )
+
         except Exception as e:
             logging.warning(
                 "Файл недоступен: %s", e
@@ -1017,25 +1167,37 @@ async def clear_archive(message: Message):
     )
 
 
+# ========== ИНСТРУКЦИЯ ==========
+
 @dp.message(F.text == "📖 Инструкция")
 async def instruction(message: Message):
+    if message.chat.type != "private":
+        return
+
     await message.answer(
         "📖 ИНСТРУКЦИЯ\n\n"
         "1. Запустите бота.\n"
         "2. Получите подписку.\n"
-        "3. Отправьте обычное фото, видео, "
-        "голосовое сообщение или документ боту.\n"
-        "4. Откройте раздел «Мой архив».\n\n"
-        "Для очистки архива: /clear_archive\n"
-        "Проверка подписки: /subscription\n\n"
-        "Одноразовые и защищённые файлы "
-        "не сохраняются."
+        "3. Подключите Telegram Business.\n"
+        "4. Получайте уведомления о событиях "
+        "изменения и удаления сообщений.\n"
+        "5. Отправляйте обычные медиафайлы "
+        "боту для сохранения в архив.\n\n"
+        "Проверка подписки: /subscription\n"
+        "Очистка архива: /clear_archive\n\n"
+        "Защищённые одноразовые фотографии "
+        "и видео не сохраняются."
     )
 
+
+# ========== ПОДДЕРЖКА ==========
 
 @dp.message(F.text == "🆘 Поддержка")
 async def support(message: Message):
     if not message.from_user:
+        return
+
+    if message.chat.type != "private":
         return
 
     await message.answer(
@@ -1056,6 +1218,8 @@ async def unknown(message: Message):
         "или отправьте медиафайл."
     )
 
+
+# ========== ЗАПУСК БОТА ==========
 
 async def main():
     if not TOKEN:
@@ -1095,5 +1259,6 @@ async def main():
 if __name__ == "__main__":
     try:
         asyncio.run(main())
+
     except KeyboardInterrupt:
         logging.info("Бот остановлен")

@@ -1,947 +1,1099 @@
 import asyncio
 import logging
 import os
-import uuid
-from datetime import datetime, timedelta, timezone
-from threading import Thread
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import sqlite3
+import time
 
-import asyncpg
+from pathlib import Path
+from datetime import datetime, timezone
+
 from aiogram import Bot, Dispatcher, F
-from aiogram.client.default import DefaultBotProperties
-from aiogram.enums import ParseMode
-from aiogram.filters import Command
+from aiogram.filters import CommandStart, Command
 from aiogram.types import (
     Message,
     BusinessConnection,
-    BusinessMessagesDeleted,
-    CallbackQuery,
-    InlineKeyboardMarkup,
-    InlineKeyboardButton,
     ReplyKeyboardMarkup,
     KeyboardButton,
-    PreCheckoutQuery,
-    LabeledPrice,
 )
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
 
-# ================= CONFIG =================
-
-BOT_TOKEN = os.getenv("BOT_TOKEN", "")
-OWNER_ID = int(os.getenv("OWNER_ID", "8186302179"))
-DATABASE_URL = os.getenv("SUPABASE_DB_URL") or os.getenv("DATABASE_URL", "")
-ADMIN_IDS = {
-    int(x) for x in os.getenv("ADMIN_IDS", "").split(",")
-    if x.strip().isdigit()
-}
-ADMIN_IDS.add(OWNER_ID)
-
-PRICE_STARS = int(os.getenv("SUBSCRIPTION_PRICE_STARS", "100"))
-PORT = int(os.getenv("PORT", "8080"))
-SIGNATURE = os.getenv("BOT_SIGNATURE", "")
-SUBSCRIPTION_PERIOD = 2592000
+TOKEN = os.getenv("BOT_TOKEN")
+ADMIN_ID = 8186302179
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
 )
-log = logging.getLogger(__name__)
 
-bot = None
+DATA_DIR = Path(os.getenv("DATA_DIR", "data"))
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+
 dp = Dispatcher()
-pool = None
+db = sqlite3.connect(DATA_DIR / "subscriptions.db")
+
+db.executescript("""
+CREATE TABLE IF NOT EXISTS subscriptions (
+    user_id INTEGER PRIMARY KEY,
+    expires_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS users (
+    user_id INTEGER PRIMARY KEY,
+    name TEXT,
+    blocked INTEGER DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS archive (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    file_id TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS connections (
+    connection_id TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    enabled INTEGER NOT NULL
+);
+""")
+
+db.commit()
 
 
-# ================= HEALTH SERVER =================
-
-class HealthHandler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send_response(200)
-        self.end_headers()
-        self.wfile.write(b"Bot is running")
-
-    def log_message(self, *args):
-        pass
-
-
-def start_health_server():
-    server = ThreadingHTTPServer(("0.0.0.0", PORT), HealthHandler)
-    Thread(target=server.serve_forever, daemon=True).start()
-    log.info("Health server started")
-
-
-# ================= DATABASE =================
-
-async def init_db():
-    global pool
-
-    if not DATABASE_URL:
-        raise RuntimeError("SUPABASE_DB_URL is missing")
-
-    pool = await asyncpg.create_pool(
-        DATABASE_URL,
-        min_size=1,
-        max_size=5,
-        ssl="require",
-    )
-
-    async with pool.acquire() as conn:
-        await conn.execute("""
-            CREATE TABLE IF NOT EXISTS users (
-                user_id BIGINT PRIMARY KEY,
-                language TEXT DEFAULT 'ru',
-                created_at TIMESTAMPTZ DEFAULT NOW()
-            )
-        """)
-
-        await conn.execute("""
-            CREATE TABLE IF NOT EXISTS business_connections (
-                connection_id TEXT PRIMARY KEY,
-                user_id BIGINT NOT NULL,
-                can_reply BOOLEAN DEFAULT FALSE,
-                is_enabled BOOLEAN DEFAULT TRUE,
-                updated_at TIMESTAMPTZ DEFAULT NOW()
-            )
-        """)
-
-        await conn.execute("""
-            CREATE TABLE IF NOT EXISTS message_cache (
-                connection_id TEXT NOT NULL,
-                chat_id BIGINT NOT NULL,
-                message_id BIGINT NOT NULL,
-                sender_id BIGINT,
-                text TEXT,
-                created_at TIMESTAMPTZ DEFAULT NOW(),
-                PRIMARY KEY(connection_id, chat_id, message_id)
-            )
-        """)
-
-        await conn.execute("""
-            CREATE TABLE IF NOT EXISTS subscriptions (
-                user_id BIGINT PRIMARY KEY,
-                expires_at TIMESTAMPTZ,
-                eternal BOOLEAN DEFAULT FALSE,
-                eternal_granted_by BIGINT,
-                eternal_granted_at TIMESTAMPTZ
-            )
-        """)
-
-        await conn.execute("""
-            CREATE TABLE IF NOT EXISTS star_payments (
-                telegram_charge_id TEXT PRIMARY KEY,
-                user_id BIGINT NOT NULL,
-                amount INTEGER NOT NULL,
-                currency TEXT NOT NULL,
-                created_at TIMESTAMPTZ DEFAULT NOW()
-            )
-        """)
-
-        await conn.execute("""
-            CREATE TABLE IF NOT EXISTS admin_audit (
-                id BIGSERIAL PRIMARY KEY,
-                admin_id BIGINT NOT NULL,
-                target_id BIGINT NOT NULL,
-                action TEXT NOT NULL,
-                created_at TIMESTAMPTZ DEFAULT NOW()
-            )
-        """)
-
-    log.info("Database initialized")
-
-
-# ================= LANGUAGES =================
-
-TEXT = {
-    "ru": {
-        "welcome": "👋 <b>Добро пожаловать!</b>\n\nБот отслеживает события Telegram Business.",
-        "connect": "🔗 <b>Подключение</b>\n\nОткройте Telegram → Настройки → Telegram Business → Чат-боты. Выберите этого бота и выдайте необходимые разрешения.",
-        "subscription": "⭐ <b>Подписка</b>\n\nСтоимость: {price} Stars за 30 дней.",
-        "active": "✅ Подписка активна.",
-        "inactive": "❌ Подписка не активна.",
-        "language": "🌐 Выберите язык:",
-        "paid": "✅ Оплата прошла успешно. Подписка активирована.",
-    },
-    "en": {
-        "welcome": "👋 <b>Welcome!</b>\n\nThis bot monitors Telegram Business events.",
-        "connect": "🔗 <b>Connect</b>\n\nOpen Telegram → Settings → Telegram Business → Chatbots. Select this bot and grant permissions.",
-        "subscription": "⭐ <b>Subscription</b>\n\nPrice: {price} Stars for 30 days.",
-        "active": "✅ Subscription active.",
-        "inactive": "❌ Subscription inactive.",
-        "language": "🌐 Choose language:",
-        "paid": "✅ Payment successful. Subscription activated.",
-    },
-    "uk": {
-        "welcome": "👋 <b>Ласкаво просимо!</b>\n\nБот відстежує події Telegram Business.",
-        "connect": "🔗 <b>Підключення</b>\n\nВідкрийте Telegram → Налаштування → Telegram Business → Чат-боти. Оберіть цього бота та надайте дозволи.",
-        "subscription": "⭐ <b>Підписка</b>\n\nВартість: {price} Stars за 30 днів.",
-        "active": "✅ Підписка активна.",
-        "inactive": "❌ Підписка не активна.",
-        "language": "🌐 Оберіть мову:",
-        "paid": "✅ Оплату успішно отримано. Підписку активовано.",
-    },
-}
-
-
-async def get_language(user_id):
-    async with pool.acquire() as conn:
-        row = await conn.fetchrow(
-            "SELECT language FROM users WHERE user_id=$1",
-            user_id,
-        )
-    return row["language"] if row else "ru"
-
-
-async def register_user(user_id):
-    async with pool.acquire() as conn:
-        await conn.execute("""
-            INSERT INTO users(user_id)
-            VALUES($1)
-            ON CONFLICT(user_id) DO NOTHING
-        """, user_id)
-
-
-def keyboard(lang="ru"):
-    labels = {
-        "ru": ["🔗 Подключить", "📖 Как это работает", "⭐ Подписка", "🌐 Язык"],
-        "en": ["🔗 Connect", "📖 How it works", "⭐ Subscription", "🌐 Language"],
-        "uk": ["🔗 Підключити", "📖 Як це працює", "⭐ Підписка", "🌐 Мова"],
-    }
-    items = labels.get(lang, labels["ru"])
+def keyboard(rows):
     return ReplyKeyboardMarkup(
         keyboard=[
-            [KeyboardButton(text=items[0]), KeyboardButton(text=items[1])],
-            [KeyboardButton(text=items[2]), KeyboardButton(text=items[3])],
+            [KeyboardButton(text=t) for t in row]
+            for row in rows
         ],
         resize_keyboard=True,
     )
 
 
-# ================= SUBSCRIPTIONS =================
+def main_keyboard(user_id):
+    rows = [
+        ["🔗 Подключить Business"],
+        ["📁 Мой архив", "💎 Моя подписка"],
+        ["📖 Инструкция", "🆘 Поддержка"],
+    ]
 
-async def has_subscription(user_id):
-    async with pool.acquire() as conn:
-        row = await conn.fetchrow("""
-            SELECT eternal, expires_at
-            FROM subscriptions
-            WHERE user_id=$1
-        """, user_id)
+    if user_id == ADMIN_ID:
+        rows.append(["👑 Админ-панель"])
 
-    if not row:
+    return keyboard(rows)
+
+
+admin_keyboard = keyboard([
+    ["✅ Выдать подписку"],
+    ["❌ Забрать подписку"],
+    ["📋 Активные подписки"],
+    ["👥 Пользователи", "📊 Статистика"],
+    ["📢 Рассылка"],
+    ["🚫 Заблокировать", "🔓 Разблокировать"],
+    ["🔙 Назад"],
+])
+
+duration_keyboard = keyboard([
+    ["1 день", "7 дней"],
+    ["30 дней", "90 дней"],
+    ["♾ Навсегда", "✏️ Свой срок"],
+    ["🔙 Назад"],
+])
+
+cancel_keyboard = keyboard([
+    ["🔙 Назад"],
+])
+
+
+class AdminState(StatesGroup):
+    grant_id = State()
+    duration = State()
+    custom_days = State()
+    revoke_id = State()
+    broadcast = State()
+    block_id = State()
+    unblock_id = State()
+
+
+def is_admin(message):
+    return bool(
+        message.from_user
+        and message.from_user.id == ADMIN_ID
+        and message.chat.type == "private"
+    )
+
+
+def register_user(message):
+    user = message.from_user
+
+    if not user:
+        return
+
+    db.execute("""
+        INSERT INTO users (user_id, name)
+        VALUES (?, ?)
+        ON CONFLICT(user_id)
+        DO UPDATE SET name = excluded.name
+    """, (user.id, user.full_name))
+
+    db.commit()
+
+
+def is_blocked(user_id):
+    if user_id == ADMIN_ID:
         return False
 
-    if row["eternal"]:
+    row = db.execute(
+        "SELECT blocked FROM users WHERE user_id = ?",
+        (user_id,),
+    ).fetchone()
+
+    return bool(row and row[0])
+
+
+def get_expiry(user_id):
+    row = db.execute(
+        "SELECT expires_at FROM subscriptions WHERE user_id = ?",
+        (user_id,),
+    ).fetchone()
+
+    return row[0] if row else None
+
+
+def has_subscription(user_id):
+    if user_id == ADMIN_ID:
         return True
 
-    return bool(
-        row["expires_at"]
-        and row["expires_at"] > datetime.now(timezone.utc)
-    )
+    expires = get_expiry(user_id)
 
-
-async def subscription_expiration(user_id):
-    async with pool.acquire() as conn:
-        return await conn.fetchval(
-            "SELECT expires_at FROM subscriptions WHERE user_id=$1",
-            user_id,
+    return (
+        expires is not None
+        and (
+            expires == -1
+            or expires > time.time()
         )
-
-
-async def create_invoice(message):
-    payload = f"subscription_{message.from_user.id}_{uuid.uuid4().hex}"
-
-    link = await bot.create_invoice_link(
-        title="Подписка на 30 дней",
-        description="Доступ к функциям Telegram Business бота.",
-        payload=payload,
-        currency="XTR",
-        prices=[LabeledPrice(label="Подписка", amount=PRICE_STARS)],
-        subscription_period=SUBSCRIPTION_PERIOD,
     )
 
-    markup = InlineKeyboardMarkup(
-        inline_keyboard=[[
-            InlineKeyboardButton(text="⭐ Оплатить", url=link)
-        ]]
+
+def format_date(timestamp):
+    return datetime.fromtimestamp(
+        timestamp,
+        timezone.utc,
+    ).strftime("%d.%m.%Y %H:%M UTC")
+
+
+def subscription_text(user_id):
+    if user_id == ADMIN_ID:
+        return "👑 Администратор\n♾ Бессрочный доступ"
+
+    expires = get_expiry(user_id)
+
+    if expires is None:
+        return "❌ Подписка отсутствует"
+
+    if expires == -1:
+        return "✅ Подписка активна\n♾ Навсегда"
+
+    if expires <= time.time():
+        return "❌ Подписка закончилась"
+
+    return (
+        "✅ Подписка активна\n"
+        f"📅 Действует до: {format_date(expires)}"
     )
+
+
+def valid_id(text):
+    return bool(
+        text
+        and text.isascii()
+        and text.isdigit()
+        and len(text) <= 16
+        and 0 < int(text) < 2**52
+    )
+
+
+async def check_access(message):
+    if not message.from_user:
+        return False
+
+    if message.chat.type != "private":
+        return False
+
+    user_id = message.from_user.id
+
+    if is_blocked(user_id):
+        await message.answer(
+            "🚫 Ваш доступ заблокирован."
+        )
+        return False
+
+    if not has_subscription(user_id):
+        await message.answer(
+            "🔒 Необходима активная подписка.\n\n"
+            f"Ваш Telegram ID: {user_id}"
+        )
+        return False
+
+    return True
+
+
+async def send_long(message, text):
+    for i in range(0, len(text), 3500):
+        await message.answer(text[i:i + 3500])
+
+
+@dp.message(CommandStart(), F.chat.type == "private")
+async def start(message: Message, state: FSMContext):
+    await state.clear()
+
+    if not message.from_user:
+        return
+
+    register_user(message)
+    user_id = message.from_user.id
+
+    if is_blocked(user_id):
+        await message.answer("🚫 Вы заблокированы.")
+        return
 
     await message.answer(
-        f"⭐ Подписка на 30 дней\nСтоимость: {PRICE_STARS} Stars",
-        reply_markup=markup,
+        "👁 Добро пожаловать!\n\n"
+        "Ваш персональный архив медиафайлов.\n\n"
+        f"{subscription_text(user_id)}\n\n"
+        f"Ваш ID: {user_id}",
+        reply_markup=main_keyboard(user_id),
     )
 
 
-@dp.pre_checkout_query()
-async def pre_checkout(query: PreCheckoutQuery):
-    if query.currency != "XTR":
-        await query.answer(ok=False, error_message="Неверная валюта")
+@dp.message(F.text == "🔙 Назад", F.chat.type == "private")
+async def back(message: Message, state: FSMContext):
+    await state.clear()
+
+    if not message.from_user:
         return
 
-    if query.total_amount != PRICE_STARS:
-        await query.answer(ok=False, error_message="Неверная сумма")
+    if is_blocked(message.from_user.id):
         return
 
-    if not query.invoice_payload.startswith("subscription_"):
-        await query.answer(ok=False, error_message="Неверный счёт")
-        return
-
-    await query.answer(ok=True)
-
-
-@dp.message(F.successful_payment)
-async def successful_payment(message: Message):
-    payment = message.successful_payment
-
-    if payment.currency != "XTR" or payment.total_amount != PRICE_STARS:
-        await message.answer("Ошибка проверки платежа.")
-        return
-
-    charge_id = payment.telegram_payment_charge_id
-    expires = (
-        payment.subscription_expiration_date
-        or datetime.now(timezone.utc) + timedelta(days=30)
+    await message.answer(
+        "🏠 Главное меню",
+        reply_markup=main_keyboard(
+            message.from_user.id
+        ),
     )
 
-    if expires.tzinfo is None:
-        expires = expires.replace(tzinfo=timezone.utc)
-
-    async with pool.acquire() as conn:
-        async with conn.transaction():
-            inserted = await conn.fetchval("""
-                INSERT INTO star_payments(
-                    telegram_charge_id, user_id, amount, currency
-                )
-                VALUES($1,$2,$3,$4)
-                ON CONFLICT(telegram_charge_id) DO NOTHING
-                RETURNING telegram_charge_id
-            """, charge_id, message.from_user.id,
-                payment.total_amount, payment.currency)
-
-            if inserted:
-                await conn.execute("""
-                    INSERT INTO subscriptions(user_id, expires_at, eternal)
-                    VALUES($1,$2,FALSE)
-                    ON CONFLICT(user_id)
-                    DO UPDATE SET expires_at =
-                        CASE
-                            WHEN subscriptions.eternal
-                            THEN subscriptions.expires_at
-                            WHEN subscriptions.expires_at > NOW()
-                            THEN GREATEST(subscriptions.expires_at, $2)
-                            ELSE $2
-                        END
-                """, message.from_user.id, expires)
-
-    await message.answer(TEXT["ru"]["paid"])
-
-
-@dp.message(Command("subscribe"))
-async def subscribe_command(message: Message):
-    await create_invoice(message)
-
-
-@dp.message(Command("status"))
-async def status_command(message: Message):
-    if await has_subscription(message.from_user.id):
-        expires = await subscription_expiration(message.from_user.id)
-        if expires:
-            await message.answer(
-                f"✅ Подписка активна до: {expires.strftime('%d.%m.%Y %H:%M UTC')}"
-            )
-        else:
-            await message.answer("✅ У вас вечная подписка.")
-    else:
-        await message.answer("❌ Подписка не активна.")
-
-
-@dp.message(Command("cancel_subscription"))
-async def cancel_subscription(message: Message):
-    try:
-        payments = await bot.get_star_transactions(
-            offset="",
-            limit=100,
-        )
-        await message.answer(
-            "Для отмены регулярного платежа откройте настройки "
-            "платежей Telegram и отмените подписку там."
-        )
-    except Exception:
-        log.exception("Cancel subscription error")
-        await message.answer(
-            "Не удалось обработать запрос. Отмените подписку "
-            "в настройках платежей Telegram."
-        )
-
-
-# ================= ADMIN =================
 
 @dp.message(Command("admin"))
-async def admin_command(message: Message):
-    if message.from_user.id not in ADMIN_IDS:
-        await message.answer("⛔ Нет доступа.")
+@dp.message(F.text == "👑 Админ-панель")
+async def admin_panel(
+    message: Message,
+    state: FSMContext,
+):
+    if not is_admin(message):
+        await message.answer("⛔ Доступ запрещён.")
         return
 
+    await state.clear()
+
     await message.answer(
-        "⚙️ <b>Админ-панель</b>\n\n"
-        "/grant ID — выдать вечную подписку\n"
-        "/revoke ID — забрать вечную подписку\n"
-        "/users — количество пользователей"
+        "👑 АДМИН-ПАНЕЛЬ\n\n"
+        "🟢 Бот работает\n"
+        "♾ Бессрочный доступ\n\n"
+        "Выберите действие:",
+        reply_markup=admin_keyboard,
     )
 
 
-@dp.message(Command("grant"))
-async def grant_command(message: Message):
-    if message.from_user.id not in ADMIN_IDS:
+@dp.message(F.text == "✅ Выдать подписку")
+async def grant_start(
+    message: Message,
+    state: FSMContext,
+):
+    if not is_admin(message):
         return
 
-    parts = message.text.split()
+    await state.set_state(AdminState.grant_id)
 
-    if len(parts) != 2 or not parts[1].isdigit():
-        await message.answer("Использование: /grant USER_ID")
+    await message.answer(
+        "Введите Telegram ID пользователя:",
+        reply_markup=cancel_keyboard,
+    )
+
+
+@dp.message(AdminState.grant_id)
+async def grant_id(
+    message: Message,
+    state: FSMContext,
+):
+    if not is_admin(message):
         return
 
-    target = int(parts[1])
+    if not valid_id(message.text):
+        await message.answer(
+            "Введите корректный Telegram ID."
+        )
+        return
 
-    async with pool.acquire() as conn:
-        await conn.execute("""
-            INSERT INTO subscriptions(
-                user_id, eternal, eternal_granted_by, eternal_granted_at
-            )
-            VALUES($1,TRUE,$2,NOW())
-            ON CONFLICT(user_id)
-            DO UPDATE SET
-                eternal=TRUE,
-                eternal_granted_by=$2,
-                eternal_granted_at=NOW()
-        """, target, message.from_user.id)
+    user_id = int(message.text)
 
-        await conn.execute("""
-            INSERT INTO admin_audit(admin_id,target_id,action)
-            VALUES($1,$2,'grant')
-        """, message.from_user.id, target)
+    if has_subscription(user_id):
+        await state.clear()
 
-    await message.answer(f"✅ Вечная подписка выдана пользователю {target}.")
+        await message.answer(
+            "⚠️ У пользователя уже есть подписка.\n"
+            "Ничего не изменено.\n\n"
+            f"{subscription_text(user_id)}",
+            reply_markup=admin_keyboard,
+        )
+        return
+
+    await state.update_data(user_id=user_id)
+    await state.set_state(AdminState.duration)
+
+    await message.answer(
+        "Выберите срок подписки:",
+        reply_markup=duration_keyboard,
+    )
+
+
+async def finish_grant(
+    message,
+    state,
+    bot,
+    days,
+):
+    if not is_admin(message):
+        return
+
+    data = await state.get_data()
+    user_id = data.get("user_id")
+
+    if not user_id:
+        await state.clear()
+        await message.answer(
+            "Начните выдачу подписки заново.",
+            reply_markup=admin_keyboard,
+        )
+        return
+
+    if has_subscription(user_id):
+        await state.clear()
+
+        await message.answer(
+            "Подписка уже активна.",
+            reply_markup=admin_keyboard,
+        )
+        return
+
+    expires = (
+        -1 if days == -1
+        else int(time.time()) + days * 86400
+    )
+
+    db.execute("""
+        INSERT INTO subscriptions (user_id, expires_at)
+        VALUES (?, ?)
+        ON CONFLICT(user_id)
+        DO UPDATE SET expires_at = excluded.expires_at
+    """, (user_id, expires))
+
+    db.commit()
+    await state.clear()
+
+    await message.answer(
+        "✅ Подписка выдана!\n\n"
+        f"👤 ID: {user_id}\n"
+        f"{subscription_text(user_id)}",
+        reply_markup=admin_keyboard,
+    )
 
     try:
-        await bot.send_message(target, "🎉 Вам выдана вечная подписка!")
+        await bot.send_message(
+            user_id,
+            "🎉 Вам выдана подписка!\n\n"
+            + subscription_text(user_id),
+        )
     except Exception:
-        log.warning("Could not notify user %s", target)
+        await message.answer(
+            "Подписка сохранена, "
+            "но уведомление не доставлено."
+        )
 
 
-@dp.message(Command("revoke"))
-async def revoke_command(message: Message):
-    if message.from_user.id not in ADMIN_IDS:
+@dp.message(AdminState.duration)
+async def duration(
+    message: Message,
+    state: FSMContext,
+    bot: Bot,
+):
+    if not is_admin(message):
         return
 
-    parts = message.text.split()
+    durations = {
+        "1 день": 1,
+        "7 дней": 7,
+        "30 дней": 30,
+        "90 дней": 90,
+        "♾ Навсегда": -1,
+    }
 
-    if len(parts) != 2 or not parts[1].isdigit():
-        await message.answer("Использование: /revoke USER_ID")
+    if message.text == "✏️ Свой срок":
+        await state.set_state(
+            AdminState.custom_days
+        )
+
+        await message.answer(
+            "Введите количество дней:",
+            reply_markup=cancel_keyboard,
+        )
         return
 
-    target = int(parts[1])
-
-    async with pool.acquire() as conn:
-        await conn.execute("""
-            UPDATE subscriptions
-            SET eternal=FALSE, expires_at=NULL
-            WHERE user_id=$1
-        """, target)
-
-        await conn.execute("""
-            INSERT INTO admin_audit(admin_id,target_id,action)
-            VALUES($1,$2,'revoke')
-        """, message.from_user.id, target)
-
-    await message.answer(f"✅ Подписка пользователя {target} отозвана.")
-
-
-@dp.message(Command("users"))
-async def users_command(message: Message):
-    if message.from_user.id not in ADMIN_IDS:
+    if message.text not in durations:
+        await message.answer(
+            "Выберите срок кнопкой."
+        )
         return
 
-    async with pool.acquire() as conn:
-        count = await conn.fetchval("SELECT COUNT(*) FROM users")
+    await finish_grant(
+        message,
+        state,
+        bot,
+        durations[message.text],
+    )
 
-    await message.answer(f"👥 Пользователей: {count}")
+
+@dp.message(AdminState.custom_days)
+async def custom_days(
+    message: Message,
+    state: FSMContext,
+    bot: Bot,
+):
+    if not is_admin(message):
+        return
+
+    text = message.text or ""
+
+    if (
+        not text.isascii()
+        or not text.isdigit()
+        or len(text) > 5
+        or not 1 <= int(text) <= 36500
+    ):
+        await message.answer(
+            "Введите от 1 до 36500 дней."
+        )
+        return
+
+    await finish_grant(
+        message,
+        state,
+        bot,
+        int(text),
+    )
 
 
-# ================= START / LANGUAGE =================
+@dp.message(F.text == "❌ Забрать подписку")
+async def revoke_start(
+    message: Message,
+    state: FSMContext,
+):
+    if not is_admin(message):
+        return
 
-@dp.message(Command("start"))
-async def start_command(message: Message):
-    await register_user(message.from_user.id)
-    lang = await get_language(message.from_user.id)
+    await state.set_state(AdminState.revoke_id)
 
     await message.answer(
-        TEXT[lang]["welcome"],
-        reply_markup=keyboard(lang),
+        "Введите ID пользователя:",
+        reply_markup=cancel_keyboard,
     )
 
 
-@dp.message(Command("language"))
-async def language_command(message: Message):
-    markup = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(text="🇷🇺 Русский", callback_data="lang_ru"),
-                InlineKeyboardButton(text="🇬🇧 English", callback_data="lang_en"),
-                InlineKeyboardButton(text="🇺🇦 Українська", callback_data="lang_uk"),
-            ]
-        ]
-    )
-    await message.answer("🌐 Выберите язык:", reply_markup=markup)
-
-
-@dp.callback_query(F.data.startswith("lang_"))
-async def change_language(callback: CallbackQuery):
-    lang = callback.data.split("_", 1)[1]
-
-    if lang not in TEXT:
-        await callback.answer()
+@dp.message(AdminState.revoke_id)
+async def revoke(
+    message: Message,
+    state: FSMContext,
+    bot: Bot,
+):
+    if not is_admin(message):
         return
 
-    await register_user(callback.from_user.id)
-
-    async with pool.acquire() as conn:
-        await conn.execute("""
-            UPDATE users SET language=$1 WHERE user_id=$2
-        """, lang, callback.from_user.id)
-
-    await callback.message.edit_text("✅ Language updated.")
-    await callback.message.answer(
-        TEXT[lang]["welcome"],
-        reply_markup=keyboard(lang),
-    )
-    await callback.answer()
-
-
-# ================= MENU =================
-
-@dp.message(F.text)
-async def menu_handler(message: Message):
-    lang = await get_language(message.from_user.id)
-    text = message.text.strip().lower()
-
-    connect_words = [
-        "🔗 подключить", "🔗 connect", "🔗 підключити"
-    ]
-    how_words = [
-        "📖 как это работает", "📖 how it works", "📖 як це працює"
-    ]
-    subscription_words = [
-        "⭐ подписка", "⭐ subscription", "⭐ підписка"
-    ]
-    language_words = [
-        "🌐 язык", "🌐 language", "🌐 мова"
-    ]
-
-    if text in connect_words or text in how_words:
-        await message.answer(TEXT[lang]["connect"])
+    if not valid_id(message.text):
+        await message.answer("Некорректный ID.")
         return
 
-    if text in subscription_words:
+    user_id = int(message.text)
+
+    if user_id == ADMIN_ID:
         await message.answer(
-            TEXT[lang]["subscription"].format(price=PRICE_STARS)
+            "Нельзя отключить администратора."
         )
-        await create_invoice(message)
         return
 
-    if text in language_words:
-        await language_command(message)
+    result = db.execute(
+        "DELETE FROM subscriptions WHERE user_id = ?",
+        (user_id,),
+    )
+
+    db.commit()
+    await state.clear()
+
+    if result.rowcount == 0:
+        await message.answer(
+            "У пользователя нет подписки.",
+            reply_markup=admin_keyboard,
+        )
         return
 
+    await message.answer(
+        f"✅ Подписка {user_id} отключена.",
+        reply_markup=admin_keyboard,
+    )
 
-# ================= BUSINESS CONNECTION =================
+    try:
+        await bot.send_message(
+            user_id,
+            "❌ Ваша подписка отключена.",
+        )
+    except Exception:
+        pass
+
+
+@dp.message(F.text == "📋 Активные подписки")
+async def subscriptions(message: Message):
+    if not is_admin(message):
+        return
+
+    rows = db.execute("""
+        SELECT user_id, expires_at
+        FROM subscriptions
+        WHERE expires_at = -1 OR expires_at > ?
+        ORDER BY user_id
+    """, (int(time.time()),)).fetchall()
+
+    text = "📋 АКТИВНЫЕ ПОДПИСКИ\n\n"
+
+    for user_id, expires in rows:
+        date = (
+            "Навсегда"
+            if expires == -1
+            else format_date(expires)
+        )
+
+        text += (
+            f"👤 ID: {user_id}\n"
+            f"💎 До: {date}\n\n"
+        )
+
+    if not rows:
+        text += "Подписок пока нет."
+
+    await send_long(message, text)
+
+
+@dp.message(F.text == "👥 Пользователи")
+async def users(message: Message):
+    if not is_admin(message):
+        return
+
+    rows = db.execute(
+        "SELECT user_id, name, blocked FROM users"
+    ).fetchall()
+
+    text = f"👥 Всего пользователей: {len(rows)}\n\n"
+
+    for user_id, name, blocked in rows:
+        if blocked:
+            status = "🚫 Заблокирован"
+        elif has_subscription(user_id):
+            status = "💎 Активен"
+        else:
+            status = "❌ Без подписки"
+
+        text += (
+            f"{name}\n"
+            f"ID: {user_id}\n"
+            f"{status}\n\n"
+        )
+
+    await send_long(message, text)
+
+
+@dp.message(F.text == "📊 Статистика")
+async def statistics(message: Message):
+    if not is_admin(message):
+        return
+
+    users_count = db.execute(
+        "SELECT COUNT(*) FROM users"
+    ).fetchone()[0]
+
+    subs_count = db.execute("""
+        SELECT COUNT(*) FROM subscriptions
+        WHERE expires_at = -1 OR expires_at > ?
+    """, (int(time.time()),)).fetchone()[0]
+
+    files_count = db.execute(
+        "SELECT COUNT(*) FROM archive"
+    ).fetchone()[0]
+
+    await message.answer(
+        "📊 СТАТИСТИКА\n\n"
+        f"👥 Пользователей: {users_count}\n"
+        f"💎 Подписок: {subs_count}\n"
+        f"📁 Файлов: {files_count}"
+    )
+
+
+@dp.message(F.text == "🚫 Заблокировать")
+async def block_start(
+    message: Message,
+    state: FSMContext,
+):
+    if not is_admin(message):
+        return
+
+    await state.set_state(AdminState.block_id)
+
+    await message.answer(
+        "Введите ID для блокировки:",
+        reply_markup=cancel_keyboard,
+    )
+
+
+@dp.message(F.text == "🔓 Разблокировать")
+async def unblock_start(
+    message: Message,
+    state: FSMContext,
+):
+    if not is_admin(message):
+        return
+
+    await state.set_state(AdminState.unblock_id)
+
+    await message.answer(
+        "Введите ID для разблокировки:",
+        reply_markup=cancel_keyboard,
+    )
+
+
+@dp.message(AdminState.block_id)
+@dp.message(AdminState.unblock_id)
+async def change_block(
+    message: Message,
+    state: FSMContext,
+):
+    if not is_admin(message):
+        return
+
+    if not valid_id(message.text):
+        await message.answer("Некорректный ID.")
+        return
+
+    user_id = int(message.text)
+
+    if user_id == ADMIN_ID:
+        await message.answer(
+            "Это ID администратора."
+        )
+        return
+
+    current = await state.get_state()
+
+    blocked = int(
+        current == AdminState.block_id.state
+    )
+
+    db.execute("""
+        INSERT INTO users (user_id, name, blocked)
+        VALUES (?, ?, ?)
+        ON CONFLICT(user_id)
+        DO UPDATE SET blocked = excluded.blocked
+    """, (
+        user_id,
+        "Пользователь",
+        blocked,
+    ))
+
+    db.commit()
+    await state.clear()
+
+    await message.answer(
+        "✅ Статус пользователя изменён.",
+        reply_markup=admin_keyboard,
+    )
+
+
+@dp.message(F.text == "📢 Рассылка")
+async def broadcast_start(
+    message: Message,
+    state: FSMContext,
+):
+    if not is_admin(message):
+        return
+
+    await state.set_state(AdminState.broadcast)
+
+    await message.answer(
+        "Введите текст рассылки:",
+        reply_markup=cancel_keyboard,
+    )
+
+
+@dp.message(AdminState.broadcast)
+async def broadcast(
+    message: Message,
+    state: FSMContext,
+    bot: Bot,
+):
+    if not is_admin(message):
+        return
+
+    if not message.text:
+        await message.answer("Отправьте текст.")
+        return
+
+    rows = db.execute("""
+        SELECT user_id FROM users
+        WHERE blocked = 0 AND user_id != ?
+    """, (ADMIN_ID,)).fetchall()
+
+    await state.clear()
+
+    sent = 0
+    failed = 0
+
+    for (user_id,) in rows:
+        try:
+            await bot.send_message(
+                user_id,
+                message.text,
+            )
+            sent += 1
+        except Exception:
+            failed += 1
+
+        await asyncio.sleep(0.1)
+
+    await message.answer(
+        "📢 Рассылка завершена\n\n"
+        f"Доставлено: {sent}\n"
+        f"Ошибок: {failed}",
+        reply_markup=admin_keyboard,
+    )
+
+
+@dp.message(Command("subscription"))
+@dp.message(F.text == "💎 Моя подписка")
+async def my_subscription(message: Message):
+    if not message.from_user:
+        return
+
+    if message.chat.type != "private":
+        return
+
+    user_id = message.from_user.id
+
+    await message.answer(
+        "💎 ВАША ПОДПИСКА\n\n"
+        f"Ваш ID: {user_id}\n"
+        f"{subscription_text(user_id)}"
+    )
+
 
 @dp.business_connection()
-async def business_connection_handler(connection: BusinessConnection):
-    try:
-        async with pool.acquire() as conn:
-            await conn.execute("""
-                INSERT INTO business_connections(
-                    connection_id,user_id,can_reply,is_enabled,updated_at
-                )
-                VALUES($1,$2,$3,$4,NOW())
-                ON CONFLICT(connection_id)
-                DO UPDATE SET
-                    user_id=$2,
-                    can_reply=$3,
-                    is_enabled=$4,
-                    updated_at=NOW()
-            """,
-                connection.id,
-                connection.user.id,
-                connection.can_reply,
-                connection.is_enabled,
-            )
-
-        log.info(
-            "Business connection updated: user=%s enabled=%s can_reply=%s",
-            connection.user.id,
-            connection.is_enabled,
-            connection.can_reply,
-        )
-
-        if connection.is_enabled:
-            try:
-                await bot.send_message(
-                    connection.user.id,
-                    "✅ Telegram Business аккаунт подключён.\n"
-                    "Бот готов получать доступные ему события.",
-                )
-            except Exception:
-                log.exception("Could not send connection confirmation")
-
-    except Exception:
-        log.exception("Business connection handler failed")
-
-
-# ================= BUSINESS MESSAGE =================
-
-def extract_message_text(message: Message):
-    if message.text:
-        return message.text
-
-    if message.caption:
-        return message.caption
-
-    if message.photo:
-        return "📷 Фото"
-
-    if message.video:
-        return "🎥 Видео"
-
-    if message.document:
-        return f"📎 Документ: {message.document.file_name or 'без имени'}"
-
-    if message.voice:
-        return "🎤 Голосовое сообщение"
-
-    if message.audio:
-        return "🎵 Аудио"
-
-    if message.sticker:
-        return "🙂 Стикер"
-
-    if message.animation:
-        return "🎞 GIF"
-
-    if message.location:
-        return "📍 Геолокация"
-
-    if message.contact:
-        return "👤 Контакт"
-
-    return "📩 Сообщение другого типа"
-
-
-async def cache_business_message(message: Message):
-    connection_id = message.business_connection_id
-
-    if not connection_id:
-        return
-
-    text = extract_message_text(message)
-    sender_id = message.from_user.id if message.from_user else None
-
-    async with pool.acquire() as conn:
-        await conn.execute("""
-            INSERT INTO message_cache(
-                connection_id,chat_id,message_id,sender_id,text
-            )
-            VALUES($1,$2,$3,$4,$5)
-            ON CONFLICT(connection_id,chat_id,message_id)
-            DO UPDATE SET
-                sender_id=$4,
-                text=$5,
-                created_at=NOW()
-        """,
-            connection_id,
-            message.chat.id,
-            message.message_id,
-            sender_id,
-            text,
-        )
-
-
-async def get_business_owner(connection_id):
-    async with pool.acquire() as conn:
-        return await conn.fetchrow("""
-            SELECT user_id,can_reply,is_enabled
-            FROM business_connections
-            WHERE connection_id=$1
-        """, connection_id)
-
-
-async def notify_owner(owner_id, text):
-    if not await has_subscription(owner_id):
-        log.info("Notification skipped: subscription inactive for %s", owner_id)
-        return
-
-    try:
-        await bot.send_message(
-            owner_id,
-            text,
-            disable_web_page_preview=True,
-        )
-        log.info("Notification delivered to owner %s", owner_id)
-
-    except Exception:
-        log.exception("Notification delivery failed for owner %s", owner_id)
-
-
-@dp.business_message()
-async def business_message_handler(message: Message):
-    try:
-        connection_id = message.business_connection_id
-
-        if not connection_id:
-            log.warning("Business message without connection ID")
-            return
-
-        owner = await get_business_owner(connection_id)
-
-        if not owner:
-            log.warning("Unknown business connection: %s", connection_id)
-            return
-
-        if not owner["is_enabled"]:
-            log.info("Business connection disabled: %s", connection_id)
-            return
-
-        await cache_business_message(message)
-
-        sender = message.from_user
-        sender_name = (
-            sender.full_name if sender else "Неизвестный отправитель"
-        )
-
-        sender_id = sender.id if sender else 0
-
-        # Не уведомляем владельца о его собственных сообщениях.
-        if sender_id == owner["user_id"]:
-            return
-
-        text = extract_message_text(message)
-
-        notification = (
-            "📩 <b>Новое сообщение</b>\n\n"
-            f"👤 Отправитель: {sender_name}\n"
-            f"🆔 ID: <code>{sender_id}</code>\n"
-            f"💬 Чат: <code>{message.chat.id}</code>\n"
-            f"📝 Сообщение: {text}\n"
-            f"🆔 Message ID: <code>{message.message_id}</code>"
-        )
-
-        if SIGNATURE:
-            notification += f"\n\n{SIGNATURE}"
-
-        await notify_owner(owner["user_id"], notification)
-
-    except Exception:
-        log.exception("Business message handler failed")
-
-
-# ================= EDITED BUSINESS MESSAGE =================
-
-@dp.edited_business_message()
-async def edited_business_message_handler(message: Message):
-    try:
-        connection_id = message.business_connection_id
-
-        if not connection_id:
-            return
-
-        owner = await get_business_owner(connection_id)
-
-        if not owner or not owner["is_enabled"]:
-            return
-
-        sender_id = message.from_user.id if message.from_user else 0
-
-        await cache_business_message(message)
-
-        if sender_id == owner["user_id"]:
-            return
-
-        text = extract_message_text(message)
-
-        notification = (
-            "✏️ <b>Сообщение изменено</b>\n\n"
-            f"🆔 Чат: <code>{message.chat.id}</code>\n"
-            f"🆔 Сообщение: <code>{message.message_id}</code>\n"
-            f"📝 Новый текст: {text}"
-        )
-
-        await notify_owner(owner["user_id"], notification)
-
-    except Exception:
-        log.exception("Edited business message handler failed")
-
-
-# ================= DELETED BUSINESS MESSAGES =================
-
-@dp.deleted_business_messages()
-async def deleted_business_messages_handler(
-    event: BusinessMessagesDeleted,
+async def business_connection(
+    connection: BusinessConnection,
 ):
-    try:
-        connection_id = event.business_connection_id
-        owner = await get_business_owner(connection_id)
+    user_id = connection.user.id
 
-        if not owner or not owner["is_enabled"]:
-            return
+    db.execute("""
+        INSERT INTO connections
+        (connection_id, user_id, enabled)
+        VALUES (?, ?, ?)
+        ON CONFLICT(connection_id)
+        DO UPDATE SET
+            user_id = excluded.user_id,
+            enabled = excluded.enabled
+    """, (
+        connection.id,
+        user_id,
+        int(connection.is_enabled),
+    ))
 
-        if not await has_subscription(owner["user_id"]):
-            return
+    db.commit()
 
-        deleted = []
-
-        async with pool.acquire() as conn:
-            for message_id in event.message_ids:
-                row = await conn.fetchrow("""
-                    SELECT chat_id,text
-                    FROM message_cache
-                    WHERE connection_id=$1 AND message_id=$2
-                """, connection_id, message_id)
-
-                if row:
-                    deleted.append(
-                        f"🆔 {message_id}: {row['text'] or 'Сообщение'}"
-                    )
-
-                await conn.execute("""
-                    DELETE FROM message_cache
-                    WHERE connection_id=$1 AND message_id=$2
-                """, connection_id, message_id)
-
-        if deleted:
-            notification = (
-                "🗑 <b>Удалены сообщения</b>\n\n"
-                + "\n".join(deleted)
-            )
-        else:
-            notification = (
-                "🗑 <b>Удалены сообщения</b>\n\n"
-                "Telegram сообщил об удалении сообщений, "
-                "но их содержимое отсутствует в кэше."
-            )
-
-        await notify_owner(owner["user_id"], notification)
-
-    except Exception:
-        log.exception("Deleted business messages handler failed")
-
-
-# ================= REPLY TO CACHED MESSAGE =================
-
-@dp.message(F.reply_to_message)
-async def reply_to_cached_message(message: Message):
-    try:
-        if not message.reply_to_message:
-            return
-
-        if message.from_user.id != OWNER_ID:
-            return
-
-        replied_id = message.reply_to_message.message_id
-
-        async with pool.acquire() as conn:
-            row = await conn.fetchrow("""
-                SELECT connection_id,chat_id,message_id
-                FROM message_cache
-                WHERE message_id=$1
-                ORDER BY created_at DESC
-                LIMIT 1
-            """, replied_id)
-
-        if not row:
-            return
-
-        connection_id = row["connection_id"]
-
-        owner = await get_business_owner(connection_id)
-
-        if not owner or not owner["can_reply"]:
-            await message.answer(
-                "⛔ У бота нет разрешения отвечать через этот Business аккаунт."
-            )
-            return
-
-        await bot.send_message(
-            chat_id=row["chat_id"],
-            text=message.text or message.caption or "",
-            business_connection_id=connection_id,
-        )
-
-        await message.answer("✅ Ответ отправлен.")
-
-    except Exception:
-        log.exception("Business reply failed")
-        await message.answer("❌ Не удалось отправить ответ.")
-
-
-# ================= CLEANUP =================
-
-async def cleanup_task():
-    while True:
-        try:
-            async with pool.acquire() as conn:
-                await conn.execute("""
-                    DELETE FROM message_cache
-                    WHERE created_at < NOW() - INTERVAL '90 days'
-                """)
-
-            log.info("Expired cache cleanup completed")
-
-        except Exception:
-            log.exception("Cleanup task failed")
-
-        await asyncio.sleep(3600)
-
-
-# ================= STARTUP =================
-
-async def main():
-    global bot
-
-    if not BOT_TOKEN:
-        raise RuntimeError("BOT_TOKEN is missing")
-
-    start_health_server()
-    await init_db()
-
-    bot = Bot(
-        token=BOT_TOKEN,
-        default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+    logging.info(
+        "Business connection updated: %s",
+        connection.id,
     )
 
+
+@dp.message(F.text == "🔗 Подключить Business")
+async def connect_business(
+    message: Message,
+    bot: Bot,
+):
+    if not await check_access(message):
+        return
+
     me = await bot.get_me()
-    log.info("Bot started: @%s, ID=%s", me.username, me.id)
 
-    await bot.delete_webhook(drop_pending_updates=False)
+    row = db.execute("""
+        SELECT COUNT(*) FROM connections
+        WHERE user_id = ? AND enabled = 1
+    """, (message.from_user.id,)).fetchone()
 
-    asyncio.create_task(cleanup_task())
+    status = (
+        "✅ Подключено"
+        if row[0] > 0
+        else "❌ Не подключено"
+    )
+
+    await message.answer(
+        "🔗 TELEGRAM BUSINESS\n\n"
+        f"Статус: {status}\n\n"
+        "1. Откройте настройки Telegram.\n"
+        "2. Выберите Telegram Business.\n"
+        "3. Откройте раздел чат-ботов.\n"
+        f"4. Добавьте @{me.username}.\n"
+        "5. Выберите разрешённые чаты.\n\n"
+        "Подключение регистрируется ботом."
+    )
+
+
+def get_media(message):
+    if message.has_protected_content:
+        return None
+
+    if message.photo:
+        return "photo", message.photo[-1].file_id
+
+    if message.video:
+        return "video", message.video.file_id
+
+    if message.video_note:
+        return "video_note", message.video_note.file_id
+
+    if message.voice:
+        return "voice", message.voice.file_id
+
+    if message.audio:
+        return "audio", message.audio.file_id
+
+    if message.document:
+        return "document", message.document.file_id
+
+    return None
+
+
+def archive_media(user_id, kind, file_id):
+    db.execute("""
+        INSERT INTO archive
+        (user_id, kind, file_id, created_at)
+        VALUES (?, ?, ?, ?)
+    """, (
+        user_id,
+        kind,
+        file_id,
+        int(time.time()),
+    ))
+
+    db.commit()
+
+
+async def send_media(
+    bot,
+    user_id,
+    kind,
+    file_id,
+):
+    methods = {
+        "photo": bot.send_photo,
+        "video": bot.send_video,
+        "video_note": bot.send_video_note,
+        "voice": bot.send_voice,
+        "audio": bot.send_audio,
+        "document": bot.send_document,
+    }
+
+    method = methods.get(kind)
+
+    if method:
+        await method(user_id, file_id)
+
+
+@dp.message(
+    F.photo | F.video | F.video_note |
+    F.voice | F.audio | F.document
+)
+async def save_media(message: Message):
+    if not await check_access(message):
+        return
+
+    media = get_media(message)
+
+    if not media:
+        await message.answer(
+            "Файл недоступен для сохранения."
+        )
+        return
+
+    kind, file_id = media
+
+    archive_media(
+        message.from_user.id,
+        kind,
+        file_id,
+    )
+
+    await message.answer(
+        "✅ Файл сохранён в ваш личный архив."
+    )
+
+
+@dp.message(F.text == "📁 Мой архив")
+async def archive(
+    message: Message,
+    bot: Bot,
+):
+    if not await check_access(message):
+        return
+
+    user_id = message.from_user.id
+
+    rows = db.execute("""
+        SELECT kind, file_id FROM archive
+        WHERE user_id = ?
+        ORDER BY id DESC
+        LIMIT 20
+    """, (user_id,)).fetchall()
+
+    if not rows:
+        await message.answer(
+            "📁 Ваш архив пока пуст."
+        )
+        return
+
+    await message.answer(
+        f"📁 Последние файлы: {len(rows)}"
+    )
+
+    for kind, file_id in rows:
+        try:
+            await send_media(
+                bot,
+                user_id,
+                kind,
+                file_id,
+            )
+        except Exception as e:
+            logging.warning(
+                "Файл недоступен: %s", e
+            )
+
+        await asyncio.sleep(0.15)
+
+
+@dp.message(Command("clear_archive"))
+async def clear_archive(message: Message):
+    if not message.from_user:
+        return
+
+    if message.chat.type != "private":
+        return
+
+    db.execute(
+        "DELETE FROM archive WHERE user_id = ?",
+        (message.from_user.id,),
+    )
+
+    db.commit()
+
+    await message.answer(
+        "🗑 Ваш личный архив очищен."
+    )
+
+
+@dp.message(F.text == "📖 Инструкция")
+async def instruction(message: Message):
+    await message.answer(
+        "📖 ИНСТРУКЦИЯ\n\n"
+        "1. Запустите бота.\n"
+        "2. Получите подписку.\n"
+        "3. Отправьте обычное фото, видео, "
+        "голосовое сообщение или документ боту.\n"
+        "4. Откройте раздел «Мой архив».\n\n"
+        "Для очистки архива: /clear_archive\n"
+        "Проверка подписки: /subscription\n\n"
+        "Одноразовые и защищённые файлы "
+        "не сохраняются."
+    )
+
+
+@dp.message(F.text == "🆘 Поддержка")
+async def support(message: Message):
+    if not message.from_user:
+        return
+
+    await message.answer(
+        "🆘 ПОДДЕРЖКА\n\n"
+        "Для получения подписки обратитесь "
+        "к администратору.\n\n"
+        f"Ваш ID: {message.from_user.id}"
+    )
+
+
+@dp.message(F.chat.type == "private")
+async def unknown(message: Message):
+    if not await check_access(message):
+        return
+
+    await message.answer(
+        "Выберите действие в главном меню "
+        "или отправьте медиафайл."
+    )
+
+
+async def main():
+    if not TOKEN:
+        raise RuntimeError(
+            "Не указана переменная BOT_TOKEN"
+        )
+
+    bot = Bot(token=TOKEN)
 
     try:
+        await bot.delete_webhook(
+            drop_pending_updates=False
+        )
+
+        me = await bot.get_me()
+
+        logging.info(
+            "Бот @%s успешно запущен",
+            me.username,
+        )
+
+        logging.info(
+            "Администратор: %s",
+            ADMIN_ID,
+        )
+
         await dp.start_polling(
             bot,
-            allowed_updates=[
-                "message",
-                "callback_query",
-                "pre_checkout_query",
-                "business_connection",
-                "business_message",
-                "edited_business_message",
-                "deleted_business_messages",
-            ],
+            allowed_updates=dp.resolve_used_update_types(),
         )
+
     finally:
         await bot.session.close()
-
-        if pool:
-            await pool.close()
+        db.close()
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        logging.info("Бот остановлен")

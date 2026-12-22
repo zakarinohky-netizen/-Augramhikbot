@@ -1,5 +1,4 @@
 import asyncio
-import json
 import logging
 import os
 import sqlite3
@@ -15,6 +14,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
     BusinessConnection,
+    BusinessMessagesDeleted,
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
@@ -124,6 +124,17 @@ class Database:
                 updated_at TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS business_messages (
+                business_connection_id TEXT NOT NULL,
+                chat_id INTEGER NOT NULL,
+                message_id INTEGER NOT NULL,
+                owner_id INTEGER NOT NULL,
+                sender TEXT,
+                content TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (business_connection_id, chat_id, message_id)
+            );
+
             CREATE TABLE IF NOT EXISTS payments (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id INTEGER NOT NULL,
@@ -155,6 +166,7 @@ class Database:
             CREATE INDEX IF NOT EXISTS idx_archives_user ON archives(user_id, id DESC);
             CREATE INDEX IF NOT EXISTS idx_payments_user ON payments(user_id, id DESC);
             CREATE INDEX IF NOT EXISTS idx_biz_user ON business_connections(user_id);
+            CREATE INDEX IF NOT EXISTS idx_biz_msgs_owner ON business_messages(owner_id, chat_id, message_id);
             """
         )
         self._conn.commit()
@@ -636,18 +648,136 @@ def build_router(db: Database) -> Router:
             return
         owner_id = int(conn["user_id"])
         owner = await db.ensure_user(owner_id)
-        if owner["is_banned"]:
-            return
-        if not owner["history_consent"]:
-            logger.info("BIZ_MSG skipped: history_consent=0 for owner_id=%s", owner_id)
+        if owner["is_banned"] or not owner["history_consent"]:
             return
         sender = message.from_user.username or message.from_user.full_name if message.from_user else "unknown"
         body = message.text or message.caption or f"[{message.content_type}]"
+        now = iso_now()
+        await db.execute(
+            """
+            INSERT INTO business_messages (
+                business_connection_id, chat_id, message_id, owner_id, sender, content, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(business_connection_id, chat_id, message_id) DO UPDATE SET
+                sender = excluded.sender,
+                content = excluded.content,
+                updated_at = excluded.updated_at
+            """,
+            (conn_id, message.chat.id, message.message_id, owner_id, sender, body[:4000], now),
+        )
         content = f"chat={message.chat.id} from={sender}: {body}"
         await db.execute(
             "INSERT INTO archives (user_id, source, content, created_at) VALUES (?, 'business', ?, ?)",
-            (owner_id, content[:4000], iso_now()),
+            (owner_id, content[:4000], now),
         )
+
+    @router.edited_business_message()
+    async def on_edited_business_message(message: Message, bot: Bot) -> None:
+        conn_id = message.business_connection_id
+        logger.info("BIZ_EDITED conn_id=%s chat_id=%s msg_id=%s", conn_id, message.chat.id, message.message_id)
+        if not conn_id:
+            return
+        conn = await db.fetchone(
+            "SELECT user_id, is_enabled FROM business_connections WHERE business_connection_id = ?",
+            (conn_id,),
+        )
+        if not conn or not conn["is_enabled"]:
+            return
+        owner_id = int(conn["user_id"])
+        owner = await db.ensure_user(owner_id)
+        if owner["is_banned"] or not owner["history_consent"]:
+            return
+        prev = await db.fetchone(
+            """
+            SELECT content FROM business_messages
+            WHERE business_connection_id = ? AND chat_id = ? AND message_id = ?
+            """,
+            (conn_id, message.chat.id, message.message_id),
+        )
+        old_body = prev["content"] if prev else "[неизвестно]"
+        new_body = message.text or message.caption or f"[{message.content_type}]"
+        now = iso_now()
+        await db.execute(
+            """
+            INSERT INTO business_messages (
+                business_connection_id, chat_id, message_id, owner_id, sender, content, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(business_connection_id, chat_id, message_id) DO UPDATE SET
+                content = excluded.content,
+                updated_at = excluded.updated_at
+            """,
+            (
+                conn_id,
+                message.chat.id,
+                message.message_id,
+                owner_id,
+                message.from_user.username if message.from_user else "unknown",
+                new_body[:4000],
+                now,
+            ),
+        )
+        archive_text = f"chat={message.chat.id} msg={message.message_id}: «{old_body[:500]}» → «{new_body[:500]}»"
+        await db.execute(
+            "INSERT INTO archives (user_id, source, content, created_at) VALUES (?, 'business_edit', ?, ?)",
+            (owner_id, archive_text[:4000], now),
+        )
+        try:
+            await bot.send_message(
+                chat_id=owner_id,
+                text=(
+                    f"✏️ <b>Изменено Business-сообщение</b> (чат <code>{message.chat.id}</code>)\n"
+                    f"Было: {old_body[:800]}\n"
+                    f"Стало: {new_body[:800]}"
+                ),
+            )
+        except Exception as exc:
+            logger.warning("Failed to notify owner %s on edit: %s", owner_id, exc)
+
+    @router.deleted_business_messages()
+    async def on_deleted_business_messages(event: BusinessMessagesDeleted, bot: Bot) -> None:
+        conn_id = event.business_connection_id
+        logger.info("BIZ_DELETED conn_id=%s chat_id=%s ids=%s", conn_id, event.chat.id, event.message_ids)
+        if not conn_id:
+            return
+        conn = await db.fetchone(
+            "SELECT user_id, is_enabled FROM business_connections WHERE business_connection_id = ?",
+            (conn_id,),
+        )
+        if not conn or not conn["is_enabled"]:
+            return
+        owner_id = int(conn["user_id"])
+        owner = await db.ensure_user(owner_id)
+        if owner["is_banned"] or not owner["history_consent"]:
+            return
+        saved_items: list[str] = []
+        for mid in event.message_ids:
+            row = await db.fetchone(
+                """
+                SELECT sender, content FROM business_messages
+                WHERE business_connection_id = ? AND chat_id = ? AND message_id = ?
+                """,
+                (conn_id, event.chat.id, mid),
+            )
+            if row:
+                saved_items.append(f"#{mid} ({row['sender'] or '—'}): {row['content'][:300]}")
+            else:
+                saved_items.append(f"#{mid}: [текст не был сохранён]")
+        summary = "; ".join(saved_items)
+        now = iso_now()
+        await db.execute(
+            "INSERT INTO archives (user_id, source, content, created_at) VALUES (?, 'business_delete', ?, ?)",
+            (owner_id, f"chat={event.chat.id} {summary}"[:4000], now),
+        )
+        try:
+            await bot.send_message(
+                chat_id=owner_id,
+                text=(
+                    f"🗑 <b>Удалены Business-сообщения</b> (чат <code>{event.chat.id}</code>)\n"
+                    + "\n".join(f"• {item}" for item in saved_items[:20])
+                ),
+            )
+        except Exception as exc:
+            logger.warning("Failed to notify owner %s on delete: %s", owner_id, exc)
 
     # 3. КОМАНДЫ И ГЛАВНОЕ МЕНЮ
     @router.message(CommandStart())

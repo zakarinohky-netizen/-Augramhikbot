@@ -1,1319 +1,1499 @@
+"""Telegram Business. Python 3.12+, один процесс на базу данных.
+
+Render → Background Worker, один экземпляр с постоянным диском /var/data.
+Build Command: pip install -r requirements.txt
+Start Command: python bot.py
+BOT_TOKEN — секрет из @BotFather. DATA_DIR=/var/data
+Включите Business Mode в @BotFather. Администратор должен отправить /start.
+База business.sqlite3 создаётся автоматически. Не публикуйте её и токен.
+"""
+
 import asyncio
 import logging
 import os
+import secrets
 import sqlite3
-import sys
-from datetime import datetime, timedelta, timezone
-from typing import Any, Optional
+import time
+from datetime import datetime
+from html import escape
+from pathlib import Path
+from zoneinfo import ZoneInfo
 
-from aiogram import Bot, Dispatcher, F, Router
-from aiogram.client.default import DefaultBotProperties
-from aiogram.enums import ParseMode
-from aiogram.filters import Command, CommandStart
-from aiogram.fsm.context import FSMContext
-from aiogram.fsm.state import State, StatesGroup
+from aiogram import Bot, Dispatcher, F
 from aiogram.types import (
-    BusinessConnection,
-    BusinessMessagesDeleted,
-    CallbackQuery,
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
+    InlineKeyboardButton as Button,
+    InlineKeyboardMarkup as Markup,
     KeyboardButton,
+    ReplyKeyboardMarkup,
     LabeledPrice,
     Message,
-    PreCheckoutQuery,
-    ReplyKeyboardMarkup,
+)
+from aiogram.exceptions import (
+    TelegramBadRequest,
+    TelegramForbiddenError,
+    TelegramRetryAfter,
+    TelegramNetworkError,
+    TelegramServerError,
 )
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-    stream=sys.stdout,
-)
-logger = logging.getLogger("augramhikbot")
-
-ADMIN_ID = 8186302179
-SUBSCRIPTION_PRICE_STARS = 100
-SUBSCRIPTION_DAYS = 30
-TRIAL_DAYS = 7
-SUBSCRIPTION_PAYLOAD_PREFIX = "sub_30d_"
-
-
-def utc_now() -> datetime:
-    return datetime.now(timezone.utc)
-
-
-def iso_now() -> str:
-    return utc_now().isoformat()
-
-
-def parse_iso(value: Optional[str]) -> Optional[datetime]:
-    if not value:
-        return None
-    try:
-        dt = datetime.fromisoformat(value)
-        if dt.tzinfo is None:
-            return dt.replace(tzinfo=timezone.utc)
-        return dt.astimezone(timezone.utc)
-    except ValueError:
-        return None
-
-
-def format_dt(value: Optional[str]) -> str:
-    dt = parse_iso(value)
-    if not dt:
-        return "—"
-    return dt.strftime("%d.%m.%Y %H:%M UTC")
-
-
-def is_admin(user_id: int) -> bool:
-    return user_id == ADMIN_ID
-
-
-class AdminStates(StatesGroup):
-    waiting_grant_custom = State()
-    waiting_revoke_id = State()
-    waiting_ban_id = State()
-    waiting_unban_id = State()
-    waiting_broadcast = State()
+ADMIN = 8186302179
+DAY = 86400
+PERIOD = 30 * DAY
+PRICE = 100
+KYIV = ZoneInfo("Europe/Kyiv")
+os.umask(0o077)
+folder = Path(os.getenv("DATA_DIR") or "./data")
+folder.mkdir(parents=True, exist_ok=True)
+db = sqlite3.connect(folder / "business.sqlite3", timeout=5)
+db.row_factory = sqlite3.Row
+sql = db.execute
+db.executescript("""
+PRAGMA journal_mode=WAL;
+PRAGMA synchronous=FULL;
+PRAGMA secure_delete=ON;
+CREATE TABLE IF NOT EXISTS users(
+ uid INTEGER PRIMARY KEY,name TEXT,username TEXT,started INTEGER,trial INTEGER DEFAULT 0,
+ gift INTEGER DEFAULT 0,blocked INTEGER DEFAULT 0,mode TEXT DEFAULT '',state TEXT DEFAULT '');
+CREATE TABLE IF NOT EXISTS connections(cid TEXT PRIMARY KEY,uid INTEGER,enabled INTEGER);
+CREATE TABLE IF NOT EXISTS consent(
+ token TEXT PRIMARY KEY,cid TEXT,owner INTEGER,peer INTEGER,created INTEGER,accepted INTEGER,revoked INTEGER);
+CREATE INDEX IF NOT EXISTS partners ON consent(cid,peer,revoked);
+CREATE TABLE IF NOT EXISTS history(token TEXT,mid INTEGER,author INTEGER,name TEXT,username TEXT,
+ sent INTEGER,body TEXT, PRIMARY KEY(token,mid));
+CREATE TABLE IF NOT EXISTS files(id INTEGER PRIMARY KEY AUTOINCREMENT,uid INTEGER,mid INTEGER,
+ kind TEXT,fid TEXT,label TEXT,created INTEGER,UNIQUE(uid,mid));
+CREATE TABLE IF NOT EXISTS cleanup(uid INTEGER,mid INTEGER,due INTEGER,PRIMARY KEY(uid,mid));
+CREATE TABLE IF NOT EXISTS orders(payload TEXT PRIMARY KEY,uid INTEGER,created INTEGER,
+ checkout TEXT,locked INTEGER DEFAULT 0,root TEXT,auto INTEGER DEFAULT 1,closed INTEGER DEFAULT 0);
+CREATE INDEX IF NOT EXISTS buyers ON orders(uid);
+CREATE TABLE IF NOT EXISTS payments(id INTEGER PRIMARY KEY AUTOINCREMENT,charge TEXT UNIQUE,
+ uid INTEGER,payload TEXT,amount INTEGER,paid INTEGER,expires INTEGER,first INTEGER,refunded INTEGER DEFAULT 0,revoked INTEGER DEFAULT 0);
+CREATE INDEX IF NOT EXISTS subscribers ON payments(uid,expires);
+CREATE TABLE IF NOT EXISTS notices(key TEXT PRIMARY KEY,uid INTEGER,body TEXT,action TEXT,
+ due INTEGER,sent INTEGER DEFAULT 0,scope TEXT,attempts INTEGER DEFAULT 0);
+CREATE INDEX IF NOT EXISTS pending ON notices(sent,due);
+CREATE TABLE IF NOT EXISTS processed(id INTEGER PRIMARY KEY,stamp INTEGER);
+CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY,v TEXT);
+""")
+dp = Dispatcher()
+bot: Bot
+handle = ""
 
 
-class ArchiveStates(StatesGroup):
-    waiting_note = State()
+def now():
+    return int(time.time())
 
 
-class Database:
-    def __init__(self, db_path: str) -> None:
-        parent = os.path.dirname(db_path)
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        self.db_path = db_path
-        self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
-        self._lock = asyncio.Lock()
-        self._init_schema()
+def date(t):
+    return (
+        datetime.fromtimestamp(t, KYIV).strftime("%d.%m.%Y %H:%M:%S")
+        if t
+        else "нет данных"
+    )
 
-    def _init_schema(self) -> None:
-        cur = self._conn.cursor()
-        cur.executescript(
-            """
-            PRAGMA journal_mode=WAL;
-            PRAGMA foreign_keys=ON;
 
-            CREATE TABLE IF NOT EXISTS users (
-                user_id INTEGER PRIMARY KEY,
-                username TEXT,
-                full_name TEXT,
-                is_banned INTEGER NOT NULL DEFAULT 0,
-                subscription_until TEXT,
-                is_lifetime INTEGER NOT NULL DEFAULT 0,
-                subscription_type TEXT NOT NULL DEFAULT 'none',
-                trial_used INTEGER NOT NULL DEFAULT 0,
-                auto_renew INTEGER NOT NULL DEFAULT 1,
-                history_consent INTEGER NOT NULL DEFAULT 0,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-            );
+def one(q, *a):
+    return sql(q, a).fetchone()
 
-            CREATE TABLE IF NOT EXISTS business_connections (
-                business_connection_id TEXT PRIMARY KEY,
-                user_id INTEGER NOT NULL,
-                user_chat_id INTEGER,
-                can_reply INTEGER NOT NULL DEFAULT 0,
-                is_enabled INTEGER NOT NULL DEFAULT 1,
-                updated_at TEXT NOT NULL
-            );
 
-            CREATE TABLE IF NOT EXISTS business_messages (
-                business_connection_id TEXT NOT NULL,
-                chat_id INTEGER NOT NULL,
-                message_id INTEGER NOT NULL,
-                owner_id INTEGER NOT NULL,
-                sender TEXT,
-                content TEXT NOT NULL,
-                updated_at TEXT NOT NULL,
-                PRIMARY KEY (business_connection_id, chat_id, message_id)
-            );
+def rows(q, *a):
+    return sql(q, a).fetchall()
 
-            CREATE TABLE IF NOT EXISTS payments (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL,
-                username TEXT,
-                telegram_payment_charge_id TEXT UNIQUE NOT NULL,
-                provider_payment_charge_id TEXT,
-                amount_stars INTEGER NOT NULL,
-                days INTEGER NOT NULL,
-                payment_type TEXT NOT NULL,
-                created_at TEXT NOT NULL
-            );
 
-            CREATE TABLE IF NOT EXISTS sent_notifications (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL,
-                notif_key TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                UNIQUE(user_id, notif_key)
-            );
+def user(u):
+    return one("SELECT * FROM users WHERE uid=?", u)
 
-            CREATE TABLE IF NOT EXISTS archives (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL,
-                source TEXT NOT NULL,
-                content TEXT NOT NULL,
-                created_at TEXT NOT NULL
-            );
 
-            CREATE INDEX IF NOT EXISTS idx_archives_user ON archives(user_id, id DESC);
-            CREATE INDEX IF NOT EXISTS idx_payments_user ON payments(user_id, id DESC);
-            CREATE INDEX IF NOT EXISTS idx_biz_user ON business_connections(user_id);
-            CREATE INDEX IF NOT EXISTS idx_biz_msgs_owner ON business_messages(owner_id, chat_id, message_id);
-            """
+def paid(u):
+    return one(
+        """SELECT p.*,o.root,o.auto FROM payments p JOIN orders o USING(payload)
+ WHERE p.uid=? AND refunded=0 AND revoked=0 ORDER BY expires DESC LIMIT 1""",
+        u,
+    )
+
+
+def ends(u):
+    r = user(u)
+    if u == ADMIN:
+        return 10**12
+    if not r or r["blocked"]:
+        return 0
+    p = paid(u)
+    return max(r["trial"], r["gift"], p["expires"] if p else 0)
+
+
+def active(u):
+    return ends(u) > now()
+
+
+def entitle(u):
+    r = user(u)
+    if u == ADMIN:
+        return "Администратор"
+    if r["blocked"]:
+        return "Заблокирован"
+    if not active(u):
+        return "Доступ закончился"
+    if r["gift"] == 10**12:
+        return "Бессрочная"
+    p = paid(u)
+    if p and p["expires"] > now():
+        return "Платная"
+    return "Подарочная" if r["gift"] > now() else "Пробная"
+
+
+def queue(u, body, key=None, action="", scope=None):
+    sql(
+        "INSERT OR IGNORE INTO notices(key,uid,body,action,due,scope) VALUES(?,?,?,?,?,?)",
+        (key or secrets.token_hex(16), u, body, action, now(), scope),
+    )
+
+
+def inline(*pairs):
+    return Markup(
+        inline_keyboard=[
+            [
+                (
+                    Button(text=s, url=a)
+                    if a.startswith(("https://", "tg://"))
+                    else Button(text=s, callback_data=a)
+                )
+            ]
+            for s, a in [
+                (
+                    s,
+                    {
+                        "buy": "stars_buy",
+                        "status": "stars_status",
+                        "off": "stars_cancel",
+                        "on": "stars_resume",
+                    }.get(a, a),
+                )
+                for s, a in pairs
+            ]
+        ]
+    )
+
+
+MENU = [
+    "🔗 Подключить Business",
+    "💎 Моя подписка",
+    "💳 Купить подписку",
+    "📁 Мой архив",
+    "📖 Инструкция",
+    "🆘 Поддержка",
+    "👑 Админ-панель",
+]
+
+
+def menu(u):
+    keys = MENU if u == ADMIN else MENU[:-1]
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [KeyboardButton(text=x) for x in keys[i : i + 2]]
+            for i in range(0, len(keys), 2)
+        ],
+        resize_keyboard=True,
+    )
+
+
+async def say(u, s, k=None, html=False):
+    return await bot.send_message(
+        chat_id=u,
+        text=s,
+        reply_markup=k,
+        parse_mode="HTML" if html else None,
+        disable_web_page_preview=True,
+    )
+
+
+BACK = ("🔙 Назад", "home")
+BUY = ("⭐ Оформить подписку — 100 Stars", "buy")
+RENEW = ("⭐ Продлить подписку", "buy")
+TARIFF = "⭐ 100 Stars за 30 дней. Автопродление каждые 30 дней до отмены."
+
+
+async def status(u):
+    p = paid(u)
+    end = ends(u)
+    auto = "нет активной оплаты"
+    keys = []
+    if p and p["expires"] > now():
+        auto = "включено по данным бота" if p["auto"] else "отключено ботом"
+        keys.append(
+            ("❌ Отключить автопродление", "off")
+            if p["auto"]
+            else ("🔄 Включить автопродление", "on")
         )
-        self._conn.commit()
+    elif end < 10**12 and not user(u)["blocked"]:
+        keys.append(BUY)
+    hours = max(0, end - now()) // 3600
+    until = (
+        "бессрочно"
+        if end == 10**12
+        else f"{date(end)}\nОсталось {hours//24} дн. {hours%24} ч."
+    )
+    await say(
+        u,
+        f"💎 {entitle(u)}\nID {u}\nДоступ до {until}\n⭐ 100 Stars за 30 дней\n🔄 Автопродление — {auto}\nВремя по Киеву. Фактический статус проверьте в Telegram → Мои звёзды → Подписки.",
+        inline(*keys, ("📅 Проверить подписку", "status"), BACK),
+    )
 
-    async def execute(self, query: str, params: tuple[Any, ...] = ()) -> sqlite3.Cursor:
-        async with self._lock:
-            cur = self._conn.cursor()
-            cur.execute(query, params)
-            self._conn.commit()
-            return cur
 
-    async def fetchone(self, query: str, params: tuple[Any, ...] = ()) -> Optional[sqlite3.Row]:
-        async with self._lock:
-            cur = self._conn.cursor()
-            cur.execute(query, params)
-            return cur.fetchone()
+async def buy(u):
+    p = paid(u)
+    if ends(u) == 10**12 or user(u)["blocked"] or (p and p["expires"] > now()):
+        return await status(u)
+    if one("SELECT 1 FROM orders WHERE uid=? AND locked>? AND root IS NULL", u, now()):
+        return await say(
+            u, "Уже есть платёж в обработке. Проверьте подписку через несколько минут."
+        )
+    payload = f"premium:{u}:{secrets.token_hex(12)}"
+    url = await bot.create_invoice_link(
+        title="Business • 30 дней",
+        description=TARIFF,
+        payload=payload,
+        provider_token="",
+        currency="XTR",
+        prices=[LabeledPrice(label="30 дней", amount=PRICE)],
+        subscription_period=PERIOD,
+    )
+    with db:
+        sql("UPDATE orders SET closed=1 WHERE uid=? AND root IS NULL", (u,))
+        sql(
+            "INSERT INTO orders(payload,uid,created) VALUES(?,?,?)", (payload, u, now())
+        )
+    await say(
+        u,
+        TARIFF
+        + "\nСрок начинается сразу. Пробные и подарочные дни могут совпасть с платными. Ссылка действует 30 минут до начала оплаты. Условия /terms, помощь /paysupport.",
+        inline(("⭐ Оплатить 100 Stars", url), BACK),
+    )
 
-    async def fetchall(self, query: str, params: tuple[Any, ...] = ()) -> list[sqlite3.Row]:
-        async with self._lock:
-            cur = self._conn.cursor()
-            cur.execute(query, params)
-            return cur.fetchall()
 
-    async def ensure_user(
-        self,
-        user_id: int,
-        username: Optional[str] = None,
-        full_name: Optional[str] = None,
-    ) -> sqlite3.Row:
-        now = iso_now()
-        existing = await self.fetchone("SELECT * FROM users WHERE user_id = ?", (user_id,))
-        if existing is None:
-            await self.execute(
-                """
-                INSERT INTO users (
-                    user_id, username, full_name, is_banned, subscription_until,
-                    is_lifetime, subscription_type, trial_used, auto_renew,
-                    history_consent, created_at, updated_at
-                ) VALUES (?, ?, ?, 0, NULL, 0, 'none', 0, 1, 0, ?, ?)
-                """,
-                (user_id, username, full_name, now, now),
+@dp.pre_checkout_query()
+async def checkout(q):
+    u = q.from_user.id
+    o = one("SELECT * FROM orders WHERE payload=? AND uid=?", q.invoice_payload, u)
+    p = paid(u)
+    ok = bool(
+        o
+        and user(u)
+        and not user(u)["blocked"]
+        and ends(u) < 10**12
+        and q.currency == "XTR"
+        and q.total_amount == PRICE
+        and not o["closed"]
+        and not o["root"]
+        and o["created"] >= now() - 1800
+        and (not o["checkout"] or o["checkout"] == q.id)
+        and (not p or p["expires"] <= now())
+        and not one(
+            "SELECT 1 FROM orders WHERE uid=? AND payload<>? AND root IS NULL AND locked>?",
+            u,
+            o["payload"],
+            now(),
+        )
+    )
+    if ok:
+        with db:
+            sql(
+                "UPDATE orders SET checkout=?,locked=? WHERE payload=?",
+                (q.id, now() + 1800, o["payload"]),
+            )
+    await bot.answer_pre_checkout_query(
+        pre_checkout_query_id=q.id,
+        ok=ok,
+        error_message=(
+            None
+            if ok
+            else "Счёт недействителен или подписка уже оформлена. Проверьте /start."
+        ),
+        request_timeout=6,
+    )
+
+
+@dp.message(F.successful_payment)
+async def success(m):
+    p = m.successful_payment
+    u = m.chat.id
+    charge = p.telegram_payment_charge_id
+    o = one("SELECT * FROM orders WHERE payload=? AND uid=?", p.invoice_payload, u)
+    if one("SELECT 1 FROM payments WHERE charge=?", charge):
+        return
+    with db:
+        if not (
+            m.chat.type == "private"
+            and m.from_user
+            and m.from_user.id == u
+            and o
+            and o["checkout"]
+            and charge
+            and p.currency == "XTR"
+            and p.total_amount == PRICE
+            and p.is_recurring
+            and p.subscription_expiration_date
+        ):
+            queue(
+                ADMIN,
+                f"⚠️ Требуется проверка платежа {charge} пользователя {u}.",
+                f"review:{charge}",
+            )
+            queue(u, "Платёж требует проверки. Напишите /paysupport.", f"help:{charge}")
+            return
+        first = bool(p.is_first_recurring)
+        expiry = int(p.subscription_expiration_date)
+        prev = paid(u)
+        duplicate = bool(
+            (first and o["root"])
+            or (
+                prev
+                and prev["expires"] > int(m.date.timestamp())
+                and prev["payload"] != o["payload"]
+            )
+        )
+        sql(
+            "INSERT INTO payments(charge,uid,payload,amount,paid,expires,first,revoked) VALUES(?,?,?,?,?,?,?,?)",
+            (
+                charge,
+                u,
+                o["payload"],
+                PRICE,
+                int(m.date.timestamp()),
+                expiry,
+                first,
+                duplicate,
+            ),
+        )
+        if not duplicate:
+            sql(
+                "UPDATE orders SET root=coalesce(root,?),locked=0,auto=1 WHERE payload=?",
+                (charge, o["payload"]),
+            )
+        ident = (
+            "@" + m.from_user.username
+            if m.from_user.username
+            else m.from_user.full_name
+        )
+        kind = "первая оплата" if first else "продление"
+        queue(
+            ADMIN,
+            f"💰 НОВАЯ ОПЛАТА ПОДПИСКИ\n\n👤 Пользователь: {ident}\n🆔 ID: {u}\n⭐ Получено: 100 Stars\n📅 Срок: 30 дней\n🔄 Тип: {kind}\nПлатёж №{sql('SELECT last_insert_rowid()').fetchone()[0]}"
+            + ("\n⚠️ Дубликат. Проверьте и верните платёж." if duplicate else ""),
+            f"admin:{charge}",
+        )
+        if duplicate:
+            queue(
+                u,
+                "Обнаружена повторная оплата. Администратор уведомлён. Проверьте подписки Telegram и обратитесь в /paysupport.",
             )
         else:
-            new_username = username if username is not None else existing["username"]
-            new_full_name = full_name if full_name is not None else existing["full_name"]
-            await self.execute(
-                "UPDATE users SET username = ?, full_name = ?, updated_at = ? WHERE user_id = ?",
-                (new_username, new_full_name, now, user_id),
+            action = "оформлена" if first else "автоматически продлена"
+            queue(
+                u,
+                f"🎉 Ваша подписка успешно {action}!\n⭐ Оплачено: 100 Stars\n📅 Срок: 30 дней, до {date(expiry)}\n🔄 Автоматическое продление включено."
+                + (
+                    "\nДоступ заблокирован. Свяжитесь с поддержкой."
+                    if user(u)["blocked"]
+                    else ""
+                ),
+                f"paid:{charge}",
             )
-        row = await self.fetchone("SELECT * FROM users WHERE user_id = ?", (user_id,))
-        assert row is not None
-        return row
-
-    async def record_notification_once(self, user_id: int, notif_key: str) -> bool:
-        async with self._lock:
-            cur = self._conn.cursor()
-            cur.execute(
-                """
-                INSERT OR IGNORE INTO sent_notifications (user_id, notif_key, created_at)
-                VALUES (?, ?, ?)
-                """,
-                (user_id, notif_key, iso_now()),
-            )
-            self._conn.commit()
-            return cur.rowcount > 0
-
-    async def clear_notification_key(self, user_id: int, notif_key: str) -> None:
-        await self.execute(
-            "DELETE FROM sent_notifications WHERE user_id = ? AND notif_key = ?",
-            (user_id, notif_key),
-        )
 
 
-def get_subscription_info(user: sqlite3.Row) -> dict[str, Any]:
-    now = utc_now()
-    is_lifetime = bool(user["is_lifetime"])
-    sub_type = user["subscription_type"] or "none"
-    until_dt = parse_iso(user["subscription_until"])
-
-    if is_lifetime:
-        return {
-            "active": True,
-            "status_text": "💎 Активна (бессрочная)",
-            "until_text": "Бессрочно",
-            "remaining_text": "Не ограничено",
-            "until_dt": None,
-            "sub_type": "lifetime",
-        }
-
-    if until_dt and until_dt > now:
-        delta = until_dt - now
-        days = delta.days
-        hours = delta.seconds // 3600
-        label = "пробная (бесплатная неделя)" if sub_type == "trial" else "платная"
-        return {
-            "active": True,
-            "status_text": f"✅ Активна ({label})",
-            "until_text": format_dt(user["subscription_until"]),
-            "remaining_text": f"{days} дн. {hours} ч.",
-            "until_dt": until_dt,
-            "sub_type": sub_type,
-        }
-
-    return {
-        "active": False,
-        "status_text": "❌ Не активна",
-        "until_text": format_dt(user["subscription_until"]) if until_dt else "—",
-        "remaining_text": "0 дн. 0 ч.",
-        "until_dt": until_dt,
-        "sub_type": sub_type,
-    }
-
-
-def main_menu_keyboard(user_id: int) -> ReplyKeyboardMarkup:
-    rows = [
-        [KeyboardButton(text="🔗 Подключить Business"), KeyboardButton(text="💎 Моя подписка")],
-        [KeyboardButton(text="💳 Купить подписку"), KeyboardButton(text="📁 Мой архив")],
-        [KeyboardButton(text="📖 Инструкция"), KeyboardButton(text="🆘 Поддержка")],
-    ]
-    if is_admin(user_id):
-        rows.append([KeyboardButton(text="👑 Админ-панель")])
-    return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True)
-
-
-def subscription_menu_keyboard(auto_renew: bool, trial_used: bool, active: bool) -> InlineKeyboardMarkup:
-    rows: list[list[InlineKeyboardButton]] = [
-        [
-            InlineKeyboardButton(
-                text=f"⭐️ Оформить подписку — {SUBSCRIPTION_PRICE_STARS} Stars",
-                callback_data="sub_buy_stars",
-            )
-        ],
-    ]
-    if not trial_used and not active:
-        rows.append(
-            [InlineKeyboardButton(text="🎁 Активировать бесплатную неделю", callback_data="sub_start_trial")]
-        )
-    rows.append([InlineKeyboardButton(text="📅 Проверить подписку", callback_data="sub_check")])
-    if auto_renew:
-        rows.append([InlineKeyboardButton(text="❌ Отключить автопродление", callback_data="sub_autorenew_off")])
-    else:
-        rows.append([InlineKeyboardButton(text="🔄 Включить автопродление", callback_data="sub_autorenew_on")])
-    rows.append([InlineKeyboardButton(text="🔙 Назад", callback_data="back_main")])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
-
-
-def renew_prompt_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text="⭐️ Продлить подписку", callback_data="sub_buy_stars")]
-        ]
-    )
-
-
-def admin_menu_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(text="➕ 1 день", callback_data="adm_grant_1"),
-                InlineKeyboardButton(text="➕ 7 дней", callback_data="adm_grant_7"),
-                InlineKeyboardButton(text="➕ 30 дней", callback_data="adm_grant_30"),
-            ],
-            [
-                InlineKeyboardButton(text="➕ 90 дней", callback_data="adm_grant_90"),
-                InlineKeyboardButton(text="♾ Навсегда", callback_data="adm_grant_life"),
-                InlineKeyboardButton(text="✏️ Свой срок", callback_data="adm_grant_custom"),
-            ],
-            [
-                InlineKeyboardButton(text="🗑 Отобрать подписку", callback_data="adm_revoke"),
-                InlineKeyboardButton(text="📋 Активные", callback_data="adm_active"),
-            ],
-            [
-                InlineKeyboardButton(text="👥 Пользователи", callback_data="adm_users"),
-                InlineKeyboardButton(text="📊 Статистика", callback_data="adm_stats"),
-            ],
-            [
-                InlineKeyboardButton(text="📣 Рассылка", callback_data="adm_broadcast"),
-                InlineKeyboardButton(text="🚫 Бан", callback_data="adm_ban"),
-                InlineKeyboardButton(text="✅ Разбан", callback_data="adm_unban"),
-            ],
-            [
-                InlineKeyboardButton(text="⭐️ Баланс Stars", callback_data="adm_stars_balance"),
-                InlineKeyboardButton(text="🧾 Платежи", callback_data="adm_payments"),
-            ],
-            [InlineKeyboardButton(text="🔙 Назад", callback_data="back_main")],
-        ]
-    )
-
-
-async def send_subscription_invoice(bot: Bot, chat_id: int, user_id: int, is_renewal: bool = False) -> None:
-    payload = f"{SUBSCRIPTION_PAYLOAD_PREFIX}{user_id}_{'renew' if is_renewal else 'first'}_{int(utc_now().timestamp())}"
-    await bot.send_invoice(
-        chat_id=chat_id,
-        title="Подписка на бота (30 дней)",
-        description="Полный доступ к функциям бота и архиву на 30 дней.",
-        payload=payload,
-        currency="XTR",
-        prices=[LabeledPrice(label="Подписка 30 дней", amount=SUBSCRIPTION_PRICE_STARS)],
-    )
-
-
-async def notify_safe(bot: Bot, db: Database, user_id: int, notif_key: str, text: str, reply_markup: Any = None) -> None:
-    if not await db.record_notification_once(user_id, notif_key):
+def refund(charge):
+    p = one("SELECT * FROM payments WHERE charge=?", charge)
+    if not p or p["refunded"]:
         return
-    try:
-        await bot.send_message(chat_id=user_id, text=text, reply_markup=reply_markup)
-    except Exception as exc:
-        logger.warning("Failed to send notification %s to %s: %s", notif_key, user_id, exc)
+    with db:
+        sql("UPDATE payments SET refunded=? WHERE charge=?", (now(), charge))
+        for target in (p["uid"], ADMIN):
+            queue(
+                target,
+                f"↩️ Возврат 100 Stars по платежу №{p['id']}. Доступ за этот период снят. Проверьте автопродление в Telegram.",
+                f"refund:{charge}:{target}",
+            )
 
 
-async def grant_subscription(
-    db: Database,
-    user_id: int,
-    days: Optional[int],
-    lifetime: bool = False,
-    sub_type: str = "paid",
-) -> sqlite3.Row:
-    user = await db.ensure_user(user_id)
-    now = utc_now()
-    if lifetime:
-        await db.execute(
-            """
-            UPDATE users
-            SET is_lifetime = 1, subscription_until = NULL, subscription_type = 'lifetime', updated_at = ?
-            WHERE user_id = ?
-            """,
-            (now.isoformat(), user_id),
+@dp.message(F.refunded_payment)
+async def returned(m):
+    p = m.refunded_payment
+    if (
+        p.currency == "XTR"
+        and p.total_amount == PRICE
+        and one(
+            "SELECT 1 FROM payments WHERE charge=? AND payload=? AND uid=?",
+            p.telegram_payment_charge_id,
+            p.invoice_payload,
+            m.chat.id,
         )
+    ):
+        refund(p.telegram_payment_charge_id)
     else:
-        assert days is not None
-        current_until = parse_iso(user["subscription_until"])
-        base = current_until if (current_until and current_until > now) else now
-        new_until = (base + timedelta(days=days)).isoformat()
-        await db.execute(
-            """
-            UPDATE users
-            SET is_lifetime = 0, subscription_until = ?, subscription_type = ?, updated_at = ?
-            WHERE user_id = ?
-            """,
-            (new_until, sub_type, now.isoformat(), user_id),
+        with db:
+            queue(
+                ADMIN,
+                f"Неопознанный возврат {p.telegram_payment_charge_id}. Проверьте операции Stars.",
+            )
+
+
+async def toggle(u, enable):
+    p = paid(u)
+    if not p or p["expires"] <= now() or bool(p["auto"]) == enable:
+        return
+    if enable and user(u)["blocked"]:
+        return
+    await bot.edit_user_star_subscription(
+        user_id=u, telegram_payment_charge_id=p["root"], is_canceled=not enable
+    )
+    with db:
+        sql("UPDATE orders SET auto=? WHERE payload=?", (enable, p["payload"]))
+        queue(
+            u,
+            (
+                "🔄 Telegram разрешил повторное включение. Подтвердите его в разделе подписок Telegram."
+                if enable
+                else "❌ Автопродление отключено."
+            )
+            + f" Оплачено до {date(p['expires'])}.",
         )
-        for k in (
-            f"trial_24h_{new_until[:10]}",
-            f"trial_ended_{new_until[:10]}",
-            f"paid_ended_{new_until[:10]}",
+
+
+POLICY = """Журнал личного чата хранит текст, подписи, имя, username, ID и время до 30 дней на сервере бота. Владелец Business получит в личку предыдущую и новую версии при изменении, последнюю версию при удалении. Медиа из чата не сохраняются. Обе стороны могут отозвать согласие через /consents. Журнал и очередь этого чата будут очищены. Уже доставленные уведомления останутся у получателя."""
+HELP = """1. Откройте настройки Telegram → Telegram Business → Чат-боты и добавьте этого бота. Выберите личные чаты.
+2. В нужном чате отправьте /journal со своего Business-аккаунта. Или здесь отправьте /invite 123456 с ID собеседника.
+3. Прочитайте условия, подтвердите и передайте ссылку собеседнику. Он должен открыть её, нажать «Старт» и согласиться. Ссылка на 24 часа.
+4. Управляйте журналами через /consents. Уведомления приходят только владельцу. Для архива отправьте обычный файл прямо сюда.
+/privacy — данные и сроки
+/terms — условия оплаты
+/paysupport — помощь по платежам"""
+
+
+def revoke(t):
+    sql("UPDATE consent SET revoked=? WHERE token=? AND revoked IS NULL", (now(), t))
+    sql("DELETE FROM history WHERE token=?", (t,))
+    sql("DELETE FROM notices WHERE scope=? AND sent=0", (t,))
+
+
+def connection(u):
+    return one("SELECT * FROM connections WHERE uid=? AND enabled=1", u)
+
+
+@dp.business_connection()
+async def connect(c):
+    u = c.user.id
+    with db:
+        old = one("SELECT * FROM connections WHERE cid=?", c.id)
+        if old and old["uid"] != u:
+            return
+        if c.is_enabled:
+            sql("UPDATE connections SET enabled=0 WHERE uid=?", (u,))
+        sql("INSERT OR REPLACE INTO connections VALUES(?,?,?)", (c.id, u, c.is_enabled))
+        for r in rows(
+            "SELECT token FROM consent WHERE owner=? AND revoked IS NULL AND cid IN (SELECT cid FROM connections WHERE enabled=0)",
+            u,
         ):
-            await db.clear_notification_key(user_id, k)
-    updated = await db.fetchone("SELECT * FROM users WHERE user_id = ?", (user_id,))
-    assert updated is not None
-    return updated
+            revoke(r["token"])
+        if user(u) and (not old or old["enabled"] != c.is_enabled):
+            queue(
+                u,
+                (
+                    "✅ Business подключён. /help"
+                    if c.is_enabled
+                    else "Business отключён. Журналы подключения удалены."
+                ),
+            )
 
 
-async def subscription_watcher_loop(bot: Bot, db: Database) -> None:
+async def invite(u, v, confirm=False, cid=None):
+    c = connection(u)
+    if not c or not active(u):
+        return await say(u, "Нужны подключение Business и активная подписка.")
+    if not 0 < v < 2**52 or v == u:
+        return await say(u, "Укажите ID другого пользователя.")
+    if cid and cid != c["cid"]:
+        return await say(u, "Подключение изменилось. Создайте приглашение заново.")
+    if not confirm:
+        return await say(
+            u,
+            f"Владелец {u}, собеседник {v}.\n" + POLICY,
+            inline(("Согласен, создать ссылку", f"invite:{v}"), BACK),
+        )
+    r = one(
+        "SELECT * FROM consent WHERE cid=? AND peer=? AND revoked IS NULL", c["cid"], v
+    )
+    if r and r["accepted"]:
+        return await say(u, "Журнал уже включён. /consents")
+    t = secrets.token_urlsafe(16)
+    with db:
+        if r:
+            revoke(r["token"])
+        sql(
+            "INSERT INTO consent(token,cid,owner,peer,created) VALUES(?,?,?,?,?)",
+            (t, c["cid"], u, v, now()),
+        )
+    await say(
+        u,
+        f"Отправьте ссылку только собеседнику {v}.\nhttps://t.me/{handle}?start=log_{t}",
+    )
+
+
+async def consent(u, t, accept=False):
+    r = one(
+        "SELECT * FROM consent JOIN connections USING(cid) WHERE token=? AND peer=? AND revoked IS NULL AND enabled=1 AND created>?",
+        t,
+        u,
+        now() - DAY,
+    )
+    if not r or r["accepted"] or not active(r["owner"]):
+        return await say(u, "Приглашение недоступно или уже использовано. /consents")
+    owner = r["owner"]
+    if not accept:
+        return await say(
+            u,
+            f"Владелец Business {user(owner)['name']} (ID {owner}) предлагает вести журнал вашей переписки с ним.\n"
+            + POLICY,
+            inline(("Согласен на сохранение", "yes:" + t), ("Отказаться", "stop:" + t)),
+        )
+    with db:
+        sql("UPDATE consent SET accepted=? WHERE token=?", (now(), t))
+        queue(owner, f"✅ Собеседник {u} согласился. Журнал включён. /consents")
+    await say(u, "Журнал включён. Отозвать согласие можно через /consents.")
+
+
+async def agreements(u, page=0):
+    data = rows(
+        "SELECT * FROM consent WHERE (owner=? OR peer=?) AND revoked IS NULL AND (accepted IS NOT NULL OR created>?) ORDER BY created DESC LIMIT 9 OFFSET ?",
+        u,
+        u,
+        now() - DAY,
+        page * 8,
+    )
+    keys = [
+        (
+            f"Отозвать • {r['peer'] if u==r['owner'] else r['owner']} • {'активно' if r['accepted'] else 'ожидание'}",
+            "stop:" + r["token"],
+        )
+        for r in data[:8]
+    ]
+    if len(data) > 8:
+        keys.append(("Далее", f"list:{page+1}"))
+    await say(
+        u, "Согласия и приглашения" if data else "Нет согласий.", inline(*keys, BACK)
+    )
+
+
+def allowed(m):
+    if (
+        m.has_protected_content
+        or m.paid_media
+        or m.is_paid_post
+        or m.guest_query_id
+        or m.message_auto_delete_timer_changed
+    ):
+        return False
+
+    def restricted(x):
+        if isinstance(x, dict):
+            return any(
+                (
+                    key
+                    in (
+                        "ttl_seconds",
+                        "ttl",
+                        "view_once",
+                        "is_view_once",
+                        "self_destruct_time",
+                        "message_auto_delete_time",
+                        "has_protected_content",
+                        "is_ephemeral",
+                    )
+                    and value
+                )
+                or restricted(value)
+                for key, value in x.items()
+            )
+        if isinstance(x, list):
+            return any(map(restricted, x))
+        return False
+
+    return not restricted(m.model_dump(exclude_none=True))
+
+
+def identity(a, n, w):
+    if not a:
+        return "Автор неизвестен"
+    return f"""{"@"+escape(w) if w else "Без username"} (<a href="tg://user?id={a}">{escape(n or str(a))}</a>)\n[{a}]"""
+
+
+def journal(cid, v):
+    return one(
+        """SELECT * FROM consent JOIN connections USING(cid) WHERE cid=? AND peer=? AND accepted IS NOT NULL AND revoked IS NULL AND enabled=1 AND owner=uid""",
+        cid,
+        v,
+    )
+
+
+def quote(s):
+    s = s or "Текст недоступен"
+    part = s.encode("utf-16-le")[:3300].decode("utf-16-le", errors="ignore")
+    return "<blockquote>" + escape(part + ("…" if part != s else "")) + "</blockquote>"
+
+
+@dp.business_message()
+@dp.edited_business_message()
+async def business(m, event_update):
+    cid = m.business_connection_id
+    v = m.chat.id
+    c = one("SELECT * FROM connections WHERE cid=? AND enabled=1", cid)
+    if (
+        not c
+        or m.chat.type != "private"
+        or not m.from_user
+        or m.from_user.id not in (v, c["uid"])
+        or m.sender_business_bot
+    ):
+        return
+    u = c["uid"]
+    edit = event_update.edited_business_message is not None
+    if not edit and m.text == "/journal" and m.from_user.id == u and active(u):
+        return await invite(u, v)
+    r = journal(cid, v)
+    if not r:
+        return
+    t = r["token"]
+    mid = m.message_id
+    old = one("SELECT * FROM history WHERE token=? AND mid=?", t, mid)
+    sent = int(m.date.timestamp())
+    if (
+        not active(u)
+        or not allowed(m)
+        or sent <= r["accepted"]
+        or sent <= now() - PERIOD
+    ):
+        with db:
+            sql("DELETE FROM history WHERE token=? AND mid=?", (t, mid))
+        return
+    a = m.from_user
+    body = m.text or m.caption
+    if not body and m.content_type not in (
+        "photo",
+        "audio",
+        "video",
+        "voice",
+        "document",
+        "animation",
+        "video_note",
+    ):
+        return
+    with db:
+        if edit and (not old or old["body"] != body):
+            stamp = date(m.edit_date) if m.edit_date else "нет данных"
+            queue(
+                u,
+                f"{identity(a.id,a.full_name,a.username)} изменил(а) сообщение:\n\n🕒 Отправлено: {date(sent)}\n✏️ Изменено: {stamp}\n\nOld:\n{quote(old['body'] if old else None)}\n\nNew:\n{quote(body)}\n\n@{handle}",
+                f"edit:{event_update.update_id}:{t}",
+                scope=t,
+            )
+        sql(
+            "INSERT OR REPLACE INTO history VALUES(?,?,?,?,?,?,?)",
+            (t, mid, a.id, a.full_name, a.username, sent, body),
+        )
+
+
+@dp.deleted_business_messages()
+async def deleted(d):
+    stamp = now()
+    r = journal(d.business_connection_id, d.chat.id)
+    if not r:
+        return
+    t = r["token"]
+    with db:
+        for mid in d.message_ids:
+            p = one(
+                "SELECT * FROM history WHERE token=? AND mid=? AND sent>?",
+                t,
+                mid,
+                stamp - PERIOD,
+            )
+            sql("DELETE FROM history WHERE token=? AND mid=?", (t, mid))
+            if not active(r["owner"]):
+                continue
+            who = (
+                identity(p["author"], p["name"], p["username"])
+                if p
+                else "Автор неизвестен"
+            )
+            queue(
+                r["owner"],
+                f"{who}\n\n🗑 Сообщение удалено\nЧат ID {d.chat.id} • №{mid}\n🕒 Отправлено: {date(p['sent'] if p else None)}\n🗑 Событие получено: {date(stamp)}\n\nDeleted:\n{quote(p['body'] if p else None)}\n\n@{handle}",
+                f"del:{t}:{mid}",
+                scope=t,
+            )
+
+
+MEDIA = {
+    "photo": "Фото",
+    "video": "Видео",
+    "animation": "GIF",
+    "voice": "Голосовое",
+    "video_note": "Кружок",
+    "audio": "Аудио",
+    "document": "Документ",
+}
+
+
+async def archive(u, page=0):
+    data = rows(
+        "SELECT * FROM files WHERE uid=? ORDER BY id DESC LIMIT 9 OFFSET ?", u, page * 8
+    )
+    keys = [
+        (f"#{x['id']} {x['label'][:32]} • {date(x['created'])}", f"file:{x['id']}")
+        for x in data[:8]
+    ]
+    if page:
+        keys.append(("←", f"archive:{page-1}"))
+    if len(data) > 8:
+        keys.append(("→", f"archive:{page+1}"))
+    await say(
+        u,
+        "📁 Отправьте мне файл напрямую. Хранятся ссылки Telegram (file_id). Удаление копии через 30 секунд не удаляет запись архива.",
+        inline(*keys, BACK),
+    )
+
+
+async def file_action(u, action, i):
+    x = one("SELECT * FROM files WHERE uid=? AND id=?", u, i)
+    if not x:
+        return await say(u, "Запись не найдена.")
+    kind = x["kind"]
+    visual = kind in ("photo", "video", "animation")
+    if action == "file":
+        return await say(
+            u,
+            x["label"],
+            inline(
+                ("Открыть", f"send:{i}"),
+                (
+                    "🙈 Спойлер • 30 с" if visual else "⏱ Без спойлера • 30 с",
+                    f"temp:{i}",
+                ),
+                ("Удалить из архива", f"erase:{i}"),
+                ("К архиву", "archive:0"),
+            ),
+        )
+    if action == "erase":
+        with db:
+            sql("DELETE FROM files WHERE id=? AND uid=?", (i, u))
+        return await archive(u)
+    temp = action == "temp"
+    kw = {kind: x["fid"], "protect_content": temp}
+    if visual:
+        kw["has_spoiler"] = temp
+    msg = await getattr(bot, "send_" + kind)(chat_id=u, **kw)
+    if temp:
+        with db:
+            sql(
+                "INSERT OR IGNORE INTO cleanup VALUES(?,?,?)",
+                (u, msg.message_id, now() + 30),
+            )
+
+
+def purchase_keyboard():
+    return Markup(
+        inline_keyboard=[
+            [
+                Button(
+                    text="⭐ Оформить подписку — 100 Stars",
+                    callback_data="stars_buy",
+                )
+            ],
+            [
+                Button(
+                    text="📅 Проверить подписку",
+                    callback_data="stars_status",
+                )
+            ],
+        ]
+    )
+
+
+ADMIN_KEYS = {
+    "give": "🎁 Выдать доступ",
+    "take": "Отобрать доступ",
+    "block": "Заблокировать",
+    "unblock": "Разблокировать",
+    "active": "Активные подписки",
+    "users": "Пользователи",
+    "stats": "📊 Статистика",
+    "cast": "📢 Рассылка",
+    "balance": "⭐ Баланс",
+    "payments": "Платежи",
+    "refund": "Вернуть платёж",
+    "answer": "Ответить пользователю",
+}
+
+
+def state(u, mode="", value=""):
+    with db:
+        sql("UPDATE users SET mode=?,state=? WHERE uid=?", (mode, str(value), u))
+
+
+async def panel(u):
+    if u != ADMIN:
+        return
+    state(u)
+    await say(
+        u,
+        "👑 Админ-панель",
+        inline(*[(s, "a:" + k) for k, s in ADMIN_KEYS.items()], BACK),
+    )
+
+
+async def admin(u, cmd, arg="0"):
+    if u != ADMIN:
+        return
+    state(u)
+    if cmd == "balance":
+        amount = await bot.get_my_star_balance()
+        return await say(
+            u,
+            f"Баланс бота {amount.amount} ⭐ и {amount.nanostar_amount or 0} нанозвёзд.",
+        )
+    if cmd in ("active", "users", "stats"):
+        data = rows(
+            """SELECT u.*,coalesce(p.until,0) AS until FROM users u LEFT JOIN
+  (SELECT uid,max(expires) AS until FROM payments WHERE refunded=0 AND revoked=0 GROUP BY uid) p USING(uid) ORDER BY uid"""
+        )
+        t = now()
+        current = [
+            x
+            for x in data
+            if not x["blocked"]
+            and (x["uid"] == ADMIN or max(x["trial"], x["gift"], x["until"]) > t)
+        ]
+        if cmd == "stats":
+            return await say(
+                u,
+                f"Всего {len(data)}\nАктивных {len(current)}\nПлатных {sum(x['until']>t for x in current)}\nПробных без другого доступа {sum(x['trial']>t and max(x['gift'],x['until'])<=t for x in current)}\nЗаблокировано {sum(x['blocked'] for x in data)}\nBusiness подключений {one('SELECT count(*) FROM connections WHERE enabled=1')[0]}",
+            )
+        if cmd == "active":
+            data = current
+        page = int(arg)
+        lines = [
+            f"{x['uid']} • @{x['username'] or '—'} {x['name'][:35]} • {entitle(x['uid'])} • {date(ends(x['uid'])) if 0<ends(x['uid'])<10**12 else '—'}"
+            for x in data[page : page + 15]
+        ]
+    elif cmd == "payments":
+        page = int(arg)
+        data = rows("SELECT * FROM payments ORDER BY id DESC LIMIT ?", page + 16)
+        lines = [
+            f"№{x['id']} • {x['uid']} • {date(x['paid'])} • {x['amount']} ⭐ {'возврат' if x['refunded'] else 'оплата'}\n{x['charge'][:120]}"
+            for x in data[page : page + 15]
+        ]
+    else:
+        if cmd not in ADMIN_KEYS:
+            return
+        state(u, cmd)
+        prompt = {
+            "cast": "Напишите текст рассылки до 3500 символов.",
+            "refund": "Введите номер платежа из истории.",
+            "answer": "Введите ID и текст ответа через пробел.",
+        }.get(cmd, "Введите Telegram ID пользователя.")
+        return await say(u, prompt + " Для отмены /cancel.")
+    keys = []
+    if page:
+        keys.append(("←", f"a:{cmd}:{max(0,page-15)}"))
+    if len(data) > page + 15:
+        keys.append(("→", f"a:{cmd}:{page+15}"))
+    await say(
+        u, "\n".join(lines) or "Нет записей.", inline(*keys, ("В панель", "panel"))
+    )
+
+
+async def admin_input(u, mode, s):
+    if u != ADMIN:
+        return
+    if mode == "cast":
+        if not 0 < len(s) <= 3500:
+            return await say(u, "Допускается от 1 до 3500 символов.")
+        nonce = secrets.token_hex(6)
+        state(u, "confirmcast", nonce + s)
+        return await say(
+            u,
+            "Отправить всем незаблокированным пользователям?\n" + s,
+            inline(("Отправить", "cast:" + nonce), ("Отмена", "panel")),
+        )
+    if mode == "answer":
+        target, _, msg = s.partition(" ")
+        if (
+            not target.isascii()
+            or not target.isdigit()
+            or len(target) > 16
+            or not user(int(target))
+            or not 0 < len(msg) <= 3500
+        ):
+            return await say(u, "Укажите ID и ответ до 3500 символов.")
+        with db:
+            queue(int(target), "🆘 Ответ поддержки\n" + msg)
+        state(u)
+        return await say(u, "Ответ поставлен в очередь.")
+    if not s.isascii() or not s.isdigit() or len(s) > 16:
+        return await say(u, "Нужно целое положительное число. /cancel")
+    n = int(s)
+    if mode == "days":
+        return await grant(u, int(user(u)["state"]), n)
+    if mode == "refund":
+        p = one("SELECT * FROM payments WHERE id=? AND refunded=0", n)
+        if not p:
+            return await say(u, "Платёж не найден или уже возвращён.")
+        state(u, "confirmrefund", n)
+        return await say(
+            u,
+            f"Вернуть 100 Stars пользователю {p['uid']} по платежу №{n}? Действие необратимо.",
+            inline(("Да, вернуть", f"refund:{n}"), ("Отмена", "panel")),
+        )
+    if not user(n) or n == ADMIN:
+        return await say(u, "Пользователь не найден или является администратором.")
+    if mode == "give":
+        state(u, "choose", n)
+        return await say(
+            u,
+            f"Срок для {n}",
+            inline(
+                *[(f"{d} дн.", f"days:{n}:{d}") for d in (1, 7, 30, 90)],
+                ("Свой срок", f"days:{n}:custom"),
+                ("Бессрочно", f"days:{n}:forever"),
+                ("Отмена", "panel"),
+            ),
+        )
+    if mode in ("block", "take", "unblock"):
+        state(u, "confirm" + mode, n)
+        return await say(
+            u,
+            f"{ADMIN_KEYS[mode]} • {n}? При блокировке и отзыве бот запросит отмену автопродления. Возврат оформляется отдельно.",
+            inline(("Подтвердить", f"mod:{mode}:{n}"), ("Отмена", "panel")),
+        )
+    await panel(u)
+
+
+async def grant(u, v, d):
+    if u != ADMIN or v == ADMIN or not user(v):
+        return
+    if d != "forever" and not 1 <= d <= 36500:
+        return await say(u, "Выберите срок от 1 до 36500 дней.")
+    end = (
+        10**12
+        if d == "forever"
+        else min(10**12, max(now(), ends(v), user(v)["gift"]) + d * DAY)
+    )
+    with db:
+        sql("UPDATE users SET gift=? WHERE uid=?", (end, v))
+        queue(
+            v,
+            "🎁 Выдан доступ "
+            + ("бессрочно" if end == 10**12 else "до " + date(end))
+            + ". Платная подписка управляется отдельно.",
+        )
+    state(u)
+    await say(u, "Доступ выдан. Блокировка, если установлена, снимается отдельно.")
+
+
+async def moderate(u, cmd, v):
+    if (
+        u != ADMIN
+        or v == ADMIN
+        or not user(v)
+        or cmd not in ("block", "unblock", "take")
+    ):
+        return
+    if cmd != "unblock":
+        await toggle(v, False)
+    with db:
+        if cmd == "take":
+            sql("UPDATE users SET trial=0,gift=0 WHERE uid=?", (v,))
+            sql("UPDATE payments SET revoked=1 WHERE uid=?", (v,))
+        else:
+            sql("UPDATE users SET blocked=? WHERE uid=?", (cmd == "block", v))
+        if cmd != "unblock":
+            sql("UPDATE orders SET closed=1 WHERE uid=?", (v,))
+            for r in rows(
+                "SELECT token FROM consent WHERE owner=? AND revoked IS NULL", v
+            ):
+                revoke(r[0])
+        queue(
+            v,
+            {
+                "take": "Доступ отозван.",
+                "block": "Доступ заблокирован.",
+                "unblock": "Блокировка снята.",
+            }[cmd],
+        )
+    state(u)
+    await say(u, "Готово.")
+
+
+async def admin_cb(u, a, r):
+    if u != ADMIN:
+        return
+    cmd = a[0]
+    if cmd == "panel":
+        return await panel(u)
+    if cmd == "a":
+        return await admin(u, *a[1:])
+    if cmd == "cast" and r["mode"] == "confirmcast" and r["state"][:12] == a[1]:
+        with db:
+            for x in rows("SELECT uid FROM users WHERE blocked=0"):
+                queue(x[0], "📢 " + r["state"][12:], f"cast:{a[1]}:{x[0]}")
+            sql("UPDATE users SET mode='',state='' WHERE uid=?", (u,))
+        return await say(u, "Рассылка в очереди.")
+    if cmd == "days" and r["mode"] == "choose" and r["state"] == a[1]:
+        if a[2] == "custom":
+            state(u, "days", a[1])
+            return await say(u, "Введите количество дней.")
+        return await grant(u, int(a[1]), a[2] if a[2] == "forever" else int(a[2]))
+    if cmd == "mod" and r["mode"] == "confirm" + a[1] and r["state"] == a[2]:
+        return await moderate(u, a[1], int(a[2]))
+    if cmd == "refund" and r["mode"] == "confirmrefund" and r["state"] == a[1]:
+        p = one("SELECT * FROM payments WHERE id=? AND refunded=0", int(a[1]))
+        if not p:
+            return await say(u, "Уже возвращено.")
+        current = paid(p["uid"])
+        if current and current["charge"] == p["charge"]:
+            await toggle(p["uid"], False)
+        await bot.refund_star_payment(
+            user_id=p["uid"], telegram_payment_charge_id=p["charge"]
+        )
+        refund(p["charge"])
+        state(u)
+        return await say(u, "Возврат подтверждён.")
+    await say(u, "Кнопка устарела. Откройте панель заново.")
+
+
+@dp.callback_query()
+async def buttons(q):
+    if (
+        not q.message
+        or q.message.chat.type != "private"
+        or q.message.chat.id != q.from_user.id
+        or not q.data
+    ):
+        return
+    u = q.from_user.id
+    try:
+        await bot.answer_callback_query(callback_query_id=q.id)
+    except TelegramBadRequest:
+        pass
+    r = user(u)
+    if not r:
+        return await say(u, "Запустите /start")
+    a = q.data.split(":")
+    cmd = {
+        "stars_buy": "buy",
+        "stars_status": "status",
+        "stars_cancel": "off",
+        "stars_resume": "on",
+    }.get(a[0], a[0])
+    if cmd == "home":
+        state(u)
+        return await say(u, "Главное меню", menu(u))
+    if cmd == "status":
+        return await status(u)
+    if cmd in ("off", "on"):
+        await toggle(u, cmd == "on")
+        return await status(u)
+    if cmd == "list":
+        return await agreements(u, int(a[1]))
+    if cmd == "stop":
+        x = one(
+            "SELECT * FROM consent WHERE token=? AND (owner=? OR peer=?) AND revoked IS NULL",
+            a[1],
+            u,
+            u,
+        )
+        if x:
+            with db:
+                revoke(a[1])
+                if x["accepted"] or u == x["peer"]:
+                    queue(
+                        x["owner"] if u == x["peer"] else x["peer"],
+                        f"Согласие для чата с {u} отозвано. Журнал очищен.",
+                    )
+        return await agreements(u)
+    if cmd == "clear":
+        with db:
+            sql("DELETE FROM files WHERE uid=?", (u,))
+        return await say(u, "Архив очищен.")
+    if cmd == "erase":
+        return await file_action(u, cmd, int(a[1]))
+    if r["blocked"]:
+        return await say(u, "Доступ заблокирован.")
+    if cmd == "yes":
+        return await consent(u, a[1], True)
+    if cmd == "buy":
+        return await buy(u)
+    if not active(u):
+        return await status(u)
+    if cmd == "invite":
+        return await invite(u, int(a[1]), True)
+    if cmd == "archive":
+        return await archive(u, int(a[1]))
+    if cmd in ("file", "send", "temp"):
+        return await file_action(u, cmd, int(a[1]))
+    if u == ADMIN:
+        return await admin_cb(u, a, r)
+
+
+async def start(m, arg):
+    a = m.from_user
+    u = a.id
+    t = now()
+    with db:
+        if not user(u) and u != ADMIN:
+            queue(
+                u,
+                "🎉 Пробная неделя активирована до "
+                + date(t + 7 * DAY)
+                + " по Киеву. Списаний без оплаты нет.",
+                "trial:" + str(u),
+            )
+        sql(
+            """INSERT INTO users(uid,name,username,started,trial) VALUES(?,?,?,?,?)
+  ON CONFLICT(uid) DO UPDATE SET name=excluded.name,username=excluded.username,mode='',state=''""",
+            (u, a.full_name, a.username, t, 0 if u == ADMIN else t + 7 * DAY),
+        )
+    await say(
+        u,
+        "Главное меню • /help\nПри подключении журнала требуется согласие обоих участников. /privacy",
+        menu(u),
+    )
+    if arg.startswith("log_") and not user(u)["blocked"]:
+        await consent(u, arg[4:])
+
+
+@dp.message(F.chat.type == "private")
+async def private(m: Message):
+    if not m.from_user or m.from_user.id != m.chat.id or m.from_user.is_bot:
+        return
+    u = m.chat.id
+    s = (m.text or "").strip()
+    cmd, _, arg = s.partition(" ")
+    cmd = cmd.split("@")[0]
+    if cmd == "/start":
+        return await start(m, arg)
+    r = user(u)
+    if not r:
+        return await say(u, "Для начала нажмите /start")
+    if (r["name"], r["username"]) != (m.from_user.full_name, m.from_user.username):
+        with db:
+            sql(
+                "UPDATE users SET name=?,username=? WHERE uid=?",
+                (m.from_user.full_name, m.from_user.username, u),
+            )
+    if s in MENU or cmd.startswith("/"):
+        state(u)
+    if cmd == "/cancel":
+        return await say(u, "Главное меню", menu(u))
+    if cmd in ("/paysupport", "/support") or s == MENU[5]:
+        state(u, "support")
+        return await say(
+            u,
+            "Напишите обращение одним сообщением до 3000 символов. Для оплаты укажите дату и номер операции. Администратор увидит текст и ID. Не отправляйте пароли. /cancel",
+            inline(("Связаться с администратором", "tg://user?id=" + str(ADMIN))),
+        )
+    if cmd == "/terms":
+        return await say(
+            u,
+            TARIFF
+            + "\nДоступ с момента оплаты. Пробный период 7 дней один раз, без списаний. Отмена в /subscription или Telegram. Для споров и возвратов /paysupport. Используйте журнал только с согласия участников.",
+        )
+    if cmd == "/privacy":
+        return await say(
+            u,
+            POLICY
+            + "\nПрофиль, учёт пробного срока, записи согласий и платежи хранятся для работы сервиса. Ссылки на личные файлы хранятся до удаления. /cleararchive удаляет все записи архива после подтверждения. По другим вопросам /support.",
+        )
+    if cmd == "/cleararchive":
+        return await say(
+            u,
+            "Удалить все записи личного архива?",
+            inline(("Удалить все", "clear"), BACK),
+        )
+    if cmd == "/consents":
+        return await agreements(u)
+    if cmd == "/subscription" or s in (MENU[1], "⭐ Подписка"):
+        return await status(u)
+    if cmd == "/help" or s == MENU[4]:
+        return await say(u, HELP)
+    if r["mode"] == "support" and s not in MENU and not cmd.startswith("/"):
+        if not 1 <= len(s) <= 3000:
+            return await say(u, "Пришлите текст до 3000 символов.")
+        with db:
+            queue(ADMIN, f"🆘 Запрос от {u}\n{s}\nОтвет через админ-панель.")
+        state(u)
+        return await say(u, "Обращение поставлено в очередь.")
+    if r["blocked"]:
+        return await say(u, "Доступ заблокирован. /paysupport")
+    if u == ADMIN and (cmd == "/admin" or s == MENU[6]):
+        return await panel(u)
+    if u == ADMIN and r["mode"] and s not in MENU and not cmd.startswith("/"):
+        return await admin_input(u, r["mode"], s)
+    if s == MENU[2]:
+        return await buy(u)
+    if s == MENU[0]:
+        return await say(
+            u,
+            ("✅ Подключено" if connection(u) else "Не подключено")
+            + f" • @{handle}\n"
+            + HELP,
+        )
+    if not active(u):
+        return await status(u)
+    if cmd == "/invite":
+        if not arg.isascii() or not arg.isdigit() or len(arg) > 16:
+            return await say(u, "Пример /invite 123456")
+        return await invite(u, int(arg))
+    if s == MENU[3]:
+        return await archive(u)
+    kind = next((k for k in MEDIA if getattr(m, k, None)), None)
+    if kind:
+        if not allowed(m) or m.forward_origin or m.via_bot or m.business_connection_id:
+            return await say(
+                u,
+                "Принимаются только обычные файлы, отправленные напрямую без пересылки и защиты.",
+            )
+        f = m.photo[-1] if kind == "photo" else getattr(m, kind)
+        with db:
+            sql(
+                "INSERT OR IGNORE INTO files(uid,mid,kind,fid,label,created) VALUES(?,?,?,?,?,?)",
+                (
+                    u,
+                    m.message_id,
+                    kind,
+                    f.file_id,
+                    getattr(f, "file_name", None) or MEDIA[kind],
+                    now(),
+                ),
+            )
+        return await say(u, "📁 Сохранено.", inline(("Открыть архив", "archive:0")))
+    await say(u, "Выберите действие в меню. /help", menu(u))
+
+
+def expiry_worker():
+    t = now()
+    with db:
+        sql("DELETE FROM history WHERE sent<=?", (t - PERIOD,))
+        sql("UPDATE notices SET body='',sent=-1 WHERE sent=0 AND scope IS NOT NULL AND attempts>=12")
+        sql("DELETE FROM orders WHERE root IS NULL AND checkout IS NULL AND created<?",(t-DAY,))
+        sql("DELETE FROM processed WHERE stamp<?", (t - 3 * DAY,))
+        for x in rows("SELECT * FROM users WHERE blocked=0 AND uid!=?", ADMIN):
+            u = x["uid"]
+            trial = x["trial"]
+            p = paid(u)
+            if trial and not (p and p["expires"] >= trial) and x["gift"] < trial:
+                if 0 < trial - t <= DAY:
+                    queue(
+                        u,
+                        f"🔔 До конца пробного доступа осталось меньше суток. Доступ до {date(trial)}.",
+                        f"warn:{u}:{trial}",
+                        "renew",
+                    )
+                if trial <= t and not active(u) and not p:
+                    queue(
+                        u,
+                        "🔔 Пробная подписка закончилась!\n" + TARIFF,
+                        f"trialend:{u}:{trial}",
+                        "renew",
+                    )
+            if p and p["expires"] <= t:
+                queue(
+                    u,
+                    "🔔 Платная подписка закончилась!\n"
+                    + ("Другой доступ ещё действует." if active(u) else TARIFF),
+                    f"end:{u}:{p['expires']}",
+                    "renew" if not active(u) else "",
+                )
+            if x["gift"] and x["gift"] <= t and ends(u) == x["gift"]:
+                queue(
+                    u,
+                    "Подарочный доступ закончился.\n" + TARIFF,
+                    f"gift:{u}:{x['gift']}",
+                    "renew",
+                )
+
+
+def finish(k, stamp):
+    with db:
+        sql("UPDATE notices SET sent=?,body='' WHERE key=?", (stamp, k))
+
+
+async def deliver(x):
+    u = x["uid"]
+    k = x["key"]
+    if x["scope"] and (
+        not active(u)
+        or not one(
+            "SELECT 1 FROM consent WHERE token=? AND revoked IS NULL AND owner=?",
+            x["scope"],
+            u,
+        )
+    ):
+        return finish(k, -1)
+    if k.startswith("cast:") and user(u)["blocked"]:
+        return finish(k, -1)
+    if k.startswith(("warn:", "trialend:", "gift:", "end:")) and (
+        (
+            k.startswith("warn:")
+            and (user(u)["trial"] <= now() or ends(u) != user(u)["trial"])
+        )
+        or (not k.startswith("warn:") and active(u) and x["action"])
+    ):
+        return finish(k, -1)
+    try:
+        await say(
+            u,
+            x["body"],
+            (
+                inline(RENEW)
+                if x["action"] == "renew"
+                else purchase_keyboard() if k.startswith("trial:") else None
+            ),
+            bool(x["scope"]),
+        )
+    except (TelegramBadRequest, TelegramForbiddenError):
+        logging.warning("Уведомление не доставлено: %s", u)
+        return finish(k, -1)
+    except (TelegramNetworkError, TelegramServerError, TelegramRetryAfter) as e:
+        delay = getattr(e, "retry_after", min(300, 2 ** min(x["attempts"], 8)))
+        with db:
+            sql(
+                "UPDATE notices SET attempts=attempts+1,due=? WHERE key=?",
+                (now() + delay, k),
+            )
+        return
+    finish(k, now())
+
+
+async def notifications():
+    next_check = 0
     while True:
         try:
-            now = utc_now()
-            rows = await db.fetchall(
-                "SELECT * FROM users WHERE is_lifetime = 0 AND subscription_until IS NOT NULL"
+            if now() >= next_check:
+                expiry_worker()
+                next_check = now() + 30
+            x = one(
+                "SELECT * FROM notices WHERE sent=0 AND due<=? ORDER BY due,rowid LIMIT 1",
+                now(),
             )
-            for row in rows:
-                user_id = int(row["user_id"])
-                if row["is_banned"]:
+            if x:
+                await deliver(x)
+            await asyncio.sleep(0.06 if x else 0.5)
+        except Exception as e:
+            logging.error("Ошибка очереди %s", type(e).__name__)
+            await asyncio.sleep(2)
+
+
+async def cleanup():
+    while True:
+        try:
+            for x in rows("SELECT * FROM cleanup WHERE due<=? LIMIT 30", now()):
+                try:
+                    await bot.delete_message(chat_id=x["uid"], message_id=x["mid"])
+                except (TelegramBadRequest, TelegramForbiddenError):
+                    with db:
+                        queue(
+                            x["uid"],
+                            "Проверьте временную копию. Бот не смог подтвердить её удаление.",
+                        )
+                except (
+                    TelegramRetryAfter,
+                    TelegramServerError,
+                    TelegramNetworkError,
+                ) as e:
+                    with db:
+                        sql(
+                            "UPDATE cleanup SET due=? WHERE uid=? AND mid=?",
+                            (now() + getattr(e, "retry_after", 5), x["uid"], x["mid"]),
+                        )
                     continue
-                until_dt = parse_iso(row["subscription_until"])
-                if not until_dt:
-                    continue
-                sub_type = row["subscription_type"] or "none"
-                date_tag = until_dt.strftime("%Y-%m-%d_%H")
-                remaining = until_dt - now
-
-                if sub_type == "trial" and timedelta(seconds=0) < remaining <= timedelta(hours=24):
-                    await notify_safe(
-                        bot,
-                        db,
-                        user_id,
-                        f"trial_24h_{date_tag}",
-                        (
-                            "⏳ Через 24 часа заканчивается ваш бесплатный пробный период!\n\n"
-                            f"⭐️ Стоимость продления: {SUBSCRIPTION_PRICE_STARS} Stars\n"
-                            f"📅 Срок: {SUBSCRIPTION_DAYS} дней"
-                        ),
-                        reply_markup=renew_prompt_keyboard(),
+                with db:
+                    sql(
+                        "DELETE FROM cleanup WHERE uid=? AND mid=?",
+                        (x["uid"], x["mid"]),
                     )
-
-                if remaining <= timedelta(seconds=0):
-                    if sub_type == "trial":
-                        await notify_safe(
-                            bot,
-                            db,
-                            user_id,
-                            f"trial_ended_{date_tag}",
-                            (
-                                "🔔 Ваш бесплатный пробный период закончился!\n\n"
-                                "Для дальнейшего использования бота оформите подписку.\n\n"
-                                f"⭐️ Стоимость: {SUBSCRIPTION_PRICE_STARS} Stars\n"
-                                f"📅 Срок: {SUBSCRIPTION_DAYS} дней"
-                            ),
-                            reply_markup=renew_prompt_keyboard(),
-                        )
-                        await db.execute(
-                            "UPDATE users SET subscription_type = 'expired', updated_at = ? WHERE user_id = ?",
-                            (iso_now(), user_id),
-                        )
-                    elif sub_type == "paid":
-                        await notify_safe(
-                            bot,
-                            db,
-                            user_id,
-                            f"paid_ended_{date_tag}",
-                            (
-                                "🔔 Ваша подписка закончилась!\n\n"
-                                "Для дальнейшего использования бота продлите подписку.\n\n"
-                                f"⭐️ Стоимость: {SUBSCRIPTION_PRICE_STARS} Stars\n"
-                                f"📅 Срок: {SUBSCRIPTION_DAYS} дней"
-                            ),
-                            reply_markup=renew_prompt_keyboard(),
-                        )
-                        if row["auto_renew"]:
-                            await notify_safe(
-                                bot,
-                                db,
-                                user_id,
-                                f"autorenew_prompt_{date_tag}",
-                                (
-                                    "🔄 Автопродление включено: счёт на продление подписки "
-                                    f"({SUBSCRIPTION_PRICE_STARS} Stars, {SUBSCRIPTION_DAYS} дней) отправлен ниже."
-                                ),
-                            )
-                            try:
-                                await send_subscription_invoice(bot, user_id, user_id, is_renewal=True)
-                            except Exception as exc:
-                                logger.warning("Auto-renew invoice failed for %s: %s", user_id, exc)
-                        await db.execute(
-                            "UPDATE users SET subscription_type = 'expired', updated_at = ? WHERE user_id = ?",
-                            (iso_now(), user_id),
-                        )
-        except Exception as exc:
-            logger.exception("Error in subscription_watcher_loop: %s", exc)
-        await asyncio.sleep(300)
+        except Exception as e:
+            logging.error("Ошибка удаления %s", type(e).__name__)
+        await asyncio.sleep(1)
 
 
-def build_router(db: Database) -> Router:
-    router = Router()
-
-    # 1. ПЛАТЕЖИ TELEGRAM STARS (регистрируем ДО общих обработчиков текста)
-    @router.pre_checkout_query()
-    async def on_pre_checkout(query: PreCheckoutQuery) -> None:
-        user = await db.ensure_user(query.from_user.id, query.from_user.username, query.from_user.full_name)
-        if user["is_banned"]:
-            await query.answer(ok=False, error_message="Ваш аккаунт заблокирован.")
-            return
-        if not query.invoice_payload.startswith(SUBSCRIPTION_PAYLOAD_PREFIX):
-            await query.answer(ok=False, error_message="Некорректный платёж.")
-            return
-        await query.answer(ok=True)
-
-    @router.message(F.successful_payment)
-    async def on_successful_payment(message: Message, bot: Bot) -> None:
-        assert message.from_user is not None
-        assert message.successful_payment is not None
-        sp = message.successful_payment
-        user_id = message.from_user.id
-        username = message.from_user.username
-        full_name = message.from_user.full_name
-
-        await db.ensure_user(user_id, username, full_name)
-        prev_payments = await db.fetchone(
-            "SELECT COUNT(*) AS cnt FROM payments WHERE user_id = ?", (user_id,)
-        )
-        is_renewal = bool(prev_payments and int(prev_payments["cnt"]) > 0)
-        payment_type = "продление" if is_renewal else "первая оплата"
-
-        try:
-            await db.execute(
-                """
-                INSERT INTO payments (
-                    user_id, username, telegram_payment_charge_id, provider_payment_charge_id,
-                    amount_stars, days, payment_type, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    user_id,
-                    username,
-                    sp.telegram_payment_charge_id,
-                    sp.provider_payment_charge_id,
-                    sp.total_amount,
-                    SUBSCRIPTION_DAYS,
-                    payment_type,
-                    iso_now(),
-                ),
-            )
-        except sqlite3.IntegrityError:
-            logger.info("Duplicate payment charge ignored: %s", sp.telegram_payment_charge_id)
-            return
-
-        updated_user = await grant_subscription(
-            db, user_id=user_id, days=SUBSCRIPTION_DAYS, lifetime=False, sub_type="paid"
-        )
-        auto_renew_enabled = bool(updated_user["auto_renew"])
-
-        if is_renewal:
-            text = (
-                "🔄 Подписка автоматически продлена!\n\n"
-                f"⭐️ Оплачено: {sp.total_amount} Stars\n"
-                f"📅 Срок: {SUBSCRIPTION_DAYS} дней\n"
-                f"📆 Действует до: {format_dt(updated_user['subscription_until'])}"
-            )
-        else:
-            text = (
-                "🎉 Ваша подписка успешно оформлена!\n\n"
-                f"⭐️ Оплачено: {sp.total_amount} Stars\n"
-                f"📅 Срок: {SUBSCRIPTION_DAYS} дней\n"
-                + (
-                    "🔄 Автоматическое продление включено."
-                    if auto_renew_enabled
-                    else "⏸ Автоматическое продление отключено."
-                )
-            )
-        await message.answer(text, reply_markup=main_menu_keyboard(user_id))
-
-        admin_text = (
-            "💰 НОВАЯ ОПЛАТА ПОДПИСКИ\n\n"
-            f"👤 Пользователь: @{username if username else 'без_username'}\n"
-            f"🆔 ID: {user_id}\n"
-            f"⭐️ Получено: {sp.total_amount} Stars\n"
-            f"📅 Срок: {SUBSCRIPTION_DAYS} дней\n"
-            f"🔄 Тип: {payment_type}"
-        )
-        try:
-            await bot.send_message(chat_id=ADMIN_ID, text=admin_text)
-        except Exception as exc:
-            logger.warning("Failed to notify admin on payment: %s", exc)
-
-    # 2. TELEGRAM BUSINESS
-    @router.business_connection()
-    async def on_business_connection(conn: BusinessConnection) -> None:
-        logger.info(
-            "BIZ_CONN id=%s user_id=%s enabled=%s can_reply=%s",
-            conn.id,
-            conn.user.id,
-            conn.is_enabled,
-            conn.can_reply,
-        )
-        await db.ensure_user(conn.user.id, conn.user.username, conn.user.full_name)
-        await db.execute(
-            """
-            INSERT INTO business_connections (
-                business_connection_id, user_id, user_chat_id, can_reply, is_enabled, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?)
-            ON CONFLICT(business_connection_id) DO UPDATE SET
-                user_id = excluded.user_id,
-                user_chat_id = excluded.user_chat_id,
-                can_reply = excluded.can_reply,
-                is_enabled = excluded.is_enabled,
-                updated_at = excluded.updated_at
-            """,
-            (
-                conn.id,
-                conn.user.id,
-                conn.user_chat_id,
-                int(bool(conn.can_reply)),
-                int(bool(conn.is_enabled)),
-                iso_now(),
-            ),
-        )
-
-    @router.business_message()
-    async def on_business_message(message: Message) -> None:
-        conn_id = message.business_connection_id
-        logger.info("BIZ_MSG conn_id=%s chat_id=%s msg_id=%s", conn_id, message.chat.id, message.message_id)
-        if not conn_id:
-            return
-        conn = await db.fetchone(
-            "SELECT user_id, is_enabled FROM business_connections WHERE business_connection_id = ?",
-            (conn_id,),
-        )
-        if not conn or not conn["is_enabled"]:
-            logger.warning("BIZ_MSG skipped: connection missing or disabled (%s)", conn_id)
-            return
-        owner_id = int(conn["user_id"])
-        owner = await db.ensure_user(owner_id)
-        if owner["is_banned"] or not owner["history_consent"]:
-            return
-        sender = message.from_user.username or message.from_user.full_name if message.from_user else "unknown"
-        body = message.text or message.caption or f"[{message.content_type}]"
-        now = iso_now()
-        await db.execute(
-            """
-            INSERT INTO business_messages (
-                business_connection_id, chat_id, message_id, owner_id, sender, content, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(business_connection_id, chat_id, message_id) DO UPDATE SET
-                sender = excluded.sender,
-                content = excluded.content,
-                updated_at = excluded.updated_at
-            """,
-            (conn_id, message.chat.id, message.message_id, owner_id, sender, body[:4000], now),
-        )
-        content = f"chat={message.chat.id} from={sender}: {body}"
-        await db.execute(
-            "INSERT INTO archives (user_id, source, content, created_at) VALUES (?, 'business', ?, ?)",
-            (owner_id, content[:4000], now),
-        )
-
-    @router.edited_business_message()
-    async def on_edited_business_message(message: Message, bot: Bot) -> None:
-        conn_id = message.business_connection_id
-        logger.info("BIZ_EDITED conn_id=%s chat_id=%s msg_id=%s", conn_id, message.chat.id, message.message_id)
-        if not conn_id:
-            return
-        conn = await db.fetchone(
-            "SELECT user_id, is_enabled FROM business_connections WHERE business_connection_id = ?",
-            (conn_id,),
-        )
-        if not conn or not conn["is_enabled"]:
-            return
-        owner_id = int(conn["user_id"])
-        owner = await db.ensure_user(owner_id)
-        if owner["is_banned"] or not owner["history_consent"]:
-            return
-        prev = await db.fetchone(
-            """
-            SELECT content FROM business_messages
-            WHERE business_connection_id = ? AND chat_id = ? AND message_id = ?
-            """,
-            (conn_id, message.chat.id, message.message_id),
-        )
-        old_body = prev["content"] if prev else "[неизвестно]"
-        new_body = message.text or message.caption or f"[{message.content_type}]"
-        now = iso_now()
-        await db.execute(
-            """
-            INSERT INTO business_messages (
-                business_connection_id, chat_id, message_id, owner_id, sender, content, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(business_connection_id, chat_id, message_id) DO UPDATE SET
-                content = excluded.content,
-                updated_at = excluded.updated_at
-            """,
-            (
-                conn_id,
-                message.chat.id,
-                message.message_id,
-                owner_id,
-                message.from_user.username if message.from_user else "unknown",
-                new_body[:4000],
-                now,
-            ),
-        )
-        archive_text = f"chat={message.chat.id} msg={message.message_id}: «{old_body[:500]}» → «{new_body[:500]}»"
-        await db.execute(
-            "INSERT INTO archives (user_id, source, content, created_at) VALUES (?, 'business_edit', ?, ?)",
-            (owner_id, archive_text[:4000], now),
-        )
-        try:
-            await bot.send_message(
-                chat_id=owner_id,
-                text=(
-                    f"✏️ <b>Изменено Business-сообщение</b> (чат <code>{message.chat.id}</code>)\n"
-                    f"Было: {old_body[:800]}\n"
-                    f"Стало: {new_body[:800]}"
-                ),
-            )
-        except Exception as exc:
-            logger.warning("Failed to notify owner %s on edit: %s", owner_id, exc)
-
-    @router.deleted_business_messages()
-    async def on_deleted_business_messages(event: BusinessMessagesDeleted, bot: Bot) -> None:
-        conn_id = event.business_connection_id
-        logger.info("BIZ_DELETED conn_id=%s chat_id=%s ids=%s", conn_id, event.chat.id, event.message_ids)
-        if not conn_id:
-            return
-        conn = await db.fetchone(
-            "SELECT user_id, is_enabled FROM business_connections WHERE business_connection_id = ?",
-            (conn_id,),
-        )
-        if not conn or not conn["is_enabled"]:
-            return
-        owner_id = int(conn["user_id"])
-        owner = await db.ensure_user(owner_id)
-        if owner["is_banned"] or not owner["history_consent"]:
-            return
-        saved_items: list[str] = []
-        for mid in event.message_ids:
-            row = await db.fetchone(
-                """
-                SELECT sender, content FROM business_messages
-                WHERE business_connection_id = ? AND chat_id = ? AND message_id = ?
-                """,
-                (conn_id, event.chat.id, mid),
-            )
-            if row:
-                saved_items.append(f"#{mid} ({row['sender'] or '—'}): {row['content'][:300]}")
-            else:
-                saved_items.append(f"#{mid}: [текст не был сохранён]")
-        summary = "; ".join(saved_items)
-        now = iso_now()
-        await db.execute(
-            "INSERT INTO archives (user_id, source, content, created_at) VALUES (?, 'business_delete', ?, ?)",
-            (owner_id, f"chat={event.chat.id} {summary}"[:4000], now),
-        )
-        try:
-            await bot.send_message(
-                chat_id=owner_id,
-                text=(
-                    f"🗑 <b>Удалены Business-сообщения</b> (чат <code>{event.chat.id}</code>)\n"
-                    + "\n".join(f"• {item}" for item in saved_items[:20])
-                ),
-            )
-        except Exception as exc:
-            logger.warning("Failed to notify owner %s on delete: %s", owner_id, exc)
-
-    # 3. КОМАНДЫ И ГЛАВНОЕ МЕНЮ
-    @router.message(CommandStart())
-    async def cmd_start(message: Message, state: FSMContext) -> None:
-        assert message.from_user is not None
-        await state.clear()
-        user = await db.ensure_user(
-            message.from_user.id, message.from_user.username, message.from_user.full_name
-        )
-        if user["is_banned"]:
-            await message.answer("🚫 Ваш аккаунт заблокирован.")
-            return
-        await message.answer(
-            "Добро пожаловать! Выберите нужный раздел в меню ниже.",
-            reply_markup=main_menu_keyboard(user["user_id"]),
-        )
-
-    @router.message(Command("menu"))
-    async def cmd_menu(message: Message, state: FSMContext) -> None:
-        assert message.from_user is not None
-        await state.clear()
-        user = await db.ensure_user(
-            message.from_user.id, message.from_user.username, message.from_user.full_name
-        )
-        if user["is_banned"]:
-            await message.answer("🚫 Ваш аккаунт заблокирован.")
-            return
-        await message.answer("Главное меню:", reply_markup=main_menu_keyboard(user["user_id"]))
-
-    async def render_subscription_menu(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
-        user = await db.ensure_user(user_id)
-        info = get_subscription_info(user)
-        auto_renew = bool(user["auto_renew"])
-        trial_used = bool(user["trial_used"])
-        text = (
-            "💎 <b>Моя подписка</b>\n\n"
-            f"• Статус: {info['status_text']}\n"
-            f"• Дата окончания: {info['until_text']}\n"
-            f"• Осталось: {info['remaining_text']}\n"
-            f"• Стоимость продления: {SUBSCRIPTION_PRICE_STARS} Stars ({SUBSCRIPTION_DAYS} дней)\n"
-            f"• Автопродление: {'включено' if auto_renew else 'отключено'}\n"
-            f"• Telegram ID: <code>{user_id}</code>"
-        )
-        return text, subscription_menu_keyboard(auto_renew, trial_used, info["active"])
-
-    @router.message(F.text == "💎 Моя подписка")
-    async def menu_my_sub(message: Message) -> None:
-        assert message.from_user is not None
-        user = await db.ensure_user(message.from_user.id, message.from_user.username, message.from_user.full_name)
-        if user["is_banned"]:
-            return
-        text, kb = await render_subscription_menu(message.from_user.id)
-        await message.answer(text, reply_markup=kb)
-
-    @router.message(F.text == "💳 Купить подписку")
-    async def menu_buy_sub(message: Message, bot: Bot) -> None:
-        assert message.from_user is not None
-        user = await db.ensure_user(message.from_user.id, message.from_user.username, message.from_user.full_name)
-        if user["is_banned"]:
-            return
-        await send_subscription_invoice(bot, message.chat.id, message.from_user.id, is_renewal=False)
-
-    @router.message(F.text == "🔗 Подключить Business")
-    async def menu_business(message: Message) -> None:
-        assert message.from_user is not None
-        user = await db.ensure_user(message.from_user.id, message.from_user.username, message.from_user.full_name)
-        if user["is_banned"]:
-            return
-        conns = await db.fetchall(
-            "SELECT business_connection_id, is_enabled, can_reply FROM business_connections WHERE user_id = ?",
-            (message.from_user.id,),
-        )
-        active_cnt = sum(1 for c in conns if c["is_enabled"])
-        consent = bool(user["history_consent"])
-        kb = InlineKeyboardMarkup(
-            inline_keyboard=[
-                [
-                    InlineKeyboardButton(
-                        text="✅ Дать согласие на сохранение истории" if not consent else "🚫 Отозвать согласие",
-                        callback_data="biz_toggle_consent",
-                    )
-                ]
-            ]
-        )
-        await message.answer(
-            "🔗 <b>Подключение Telegram Business</b>\n\n"
-            "1. Откройте Настройки Telegram → Telegram для бизнеса → Чат-боты.\n"
-            "2. Выберите этого бота и подтвердите подключение.\n\n"
-            f"Активных подключений: <b>{active_cnt}</b>\n"
-            f"Согласие на сохранение истории: {'да' if consent else 'нет'}",
-            reply_markup=kb,
-        )
-
-    @router.message(F.text == "📁 Мой архив")
-    async def menu_archive(message: Message) -> None:
-        assert message.from_user is not None
-        user = await db.ensure_user(message.from_user.id, message.from_user.username, message.from_user.full_name)
-        if user["is_banned"]:
-            return
-        rows = await db.fetchall(
-            "SELECT id, source, content, created_at FROM archives WHERE user_id = ? ORDER BY id DESC LIMIT 10",
-            (message.from_user.id,),
-        )
-        kb = InlineKeyboardMarkup(
-            inline_keyboard=[
-                [InlineKeyboardButton(text="✍️ Добавить запись", callback_data="arch_add")],
-                [InlineKeyboardButton(text="🗑 Очистить архив", callback_data="arch_clear")],
-            ]
-        )
-        if not rows:
-            await message.answer("📁 Ваш архив пока пуст.", reply_markup=kb)
-            return
-        lines = ["📁 <b>Последние записи архива:</b>\n"]
-        for r in rows:
-            lines.append(f"• [{r['source']}] {r['content'][:200]} <i>({format_dt(r['created_at'])})</i>")
-        await message.answer("\n".join(lines), reply_markup=kb)
-
-    @router.message(F.text == "📖 Инструкция")
-    async def menu_help(message: Message) -> None:
-        await message.answer(
-            "📖 <b>Инструкция</b>\n\n"
-            "• <b>Подписка</b>: доступна бесплатная неделя (1 раз) или подписка на 30 дней за 100 Stars.\n"
-            "• <b>Telegram Business</b>: подключите бота в настройках Telegram и при необходимости включите согласие на сохранение истории.\n"
-            "• <b>Архив</b>: хранит ваши личные заметки и сохранённые записи (изолированы по ID пользователя)."
-        )
-
-    @router.message(F.text == "🆘 Поддержка")
-    async def menu_support(message: Message) -> None:
-        await message.answer(
-            f"🆘 <b>Поддержка</b>\n\nПо вопросам оплаты и работы бота обращайтесь к администратору (ID: <code>{ADMIN_ID}</code>)."
-        )
-
-    # 4. CALLBACKS ПОДПИСКИ И АРХИВА
-    @router.callback_query(F.data == "back_main")
-    async def cb_back_main(callback: CallbackQuery, state: FSMContext) -> None:
-        await state.clear()
-        if isinstance(callback.message, Message):
-            await callback.message.answer("Главное меню:", reply_markup=main_menu_keyboard(callback.from_user.id))
-        await callback.answer()
-
-    @router.callback_query(F.data == "sub_buy_stars")
-    async def cb_sub_buy(callback: CallbackQuery, bot: Bot) -> None:
-        user = await db.ensure_user(callback.from_user.id, callback.from_user.username, callback.from_user.full_name)
-        if user["is_banned"]:
-            await callback.answer("Аккаунт заблокирован", show_alert=True)
-            return
-        if isinstance(callback.message, Message):
-            await send_subscription_invoice(bot, callback.message.chat.id, callback.from_user.id, is_renewal=False)
-        await callback.answer()
-
-    @router.callback_query(F.data == "sub_start_trial")
-    async def cb_start_trial(callback: CallbackQuery) -> None:
-        user_id = callback.from_user.id
-        user = await db.ensure_user(user_id, callback.from_user.username, callback.from_user.full_name)
-        if user["is_banned"]:
-            await callback.answer("Аккаунт заблокирован", show_alert=True)
-            return
-        if user["trial_used"]:
-            await callback.answer("Пробный период уже был использован.", show_alert=True)
-            return
-        await db.execute("UPDATE users SET trial_used = 1, updated_at = ? WHERE user_id = ?", (iso_now(), user_id))
-        updated = await grant_subscription(db, user_id=user_id, days=TRIAL_DAYS, lifetime=False, sub_type="trial")
-        await notify_safe(
-            callback.bot,
-            db,
-            user_id,
-            f"trial_activated_{updated['subscription_until']}",
-            (
-                "🎁 Бесплатная неделя активирована!\n\n"
-                f"📅 Срок: {TRIAL_DAYS} дней\n"
-                f"📆 Действует до: {format_dt(updated['subscription_until'])}"
-            ),
-        )
-        text, kb = await render_subscription_menu(user_id)
-        if isinstance(callback.message, Message):
-            await callback.message.edit_text(text, reply_markup=kb)
-        await callback.answer("Пробный период активирован")
-
-    @router.callback_query(F.data == "sub_check")
-    async def cb_sub_check(callback: CallbackQuery) -> None:
-        text, kb = await render_subscription_menu(callback.from_user.id)
-        if isinstance(callback.message, Message):
-            await callback.message.edit_text(text, reply_markup=kb)
-        await callback.answer("Статус обновлён")
-
-    @router.callback_query(F.data == "sub_autorenew_off")
-    async def cb_autorenew_off(callback: CallbackQuery) -> None:
-        user_id = callback.from_user.id
-        await db.execute("UPDATE users SET auto_renew = 0, updated_at = ? WHERE user_id = ?", (iso_now(), user_id))
-        await notify_safe(
-            callback.bot,
-            db,
-            user_id,
-            f"autorenew_off_{iso_now()[:16]}",
-            "⏸ Автоматическое продление подписки отключено.",
-        )
-        text, kb = await render_subscription_menu(user_id)
-        if isinstance(callback.message, Message):
-            await callback.message.edit_text(text, reply_markup=kb)
-        await callback.answer("Автопродление отключено")
-
-    @router.callback_query(F.data == "sub_autorenew_on")
-    async def cb_autorenew_on(callback: CallbackQuery) -> None:
-        user_id = callback.from_user.id
-        await db.execute("UPDATE users SET auto_renew = 1, updated_at = ? WHERE user_id = ?", (iso_now(), user_id))
-        text, kb = await render_subscription_menu(user_id)
-        if isinstance(callback.message, Message):
-            await callback.message.edit_text(text, reply_markup=kb)
-        await callback.answer("Автопродление включено")
-
-    @router.callback_query(F.data == "biz_toggle_consent")
-    async def cb_biz_consent(callback: CallbackQuery) -> None:
-        user_id = callback.from_user.id
-        user = await db.ensure_user(user_id)
-        new_val = 0 if user["history_consent"] else 1
-        await db.execute("UPDATE users SET history_consent = ?, updated_at = ? WHERE user_id = ?", (new_val, iso_now(), user_id))
-        if isinstance(callback.message, Message):
-            await callback.message.answer(
-                "✅ Согласие на сохранение истории включено." if new_val else "🚫 Согласие на сохранение истории отозвано."
-            )
-        await callback.answer()
-
-    @router.callback_query(F.data == "arch_add")
-    async def cb_arch_add(callback: CallbackQuery, state: FSMContext) -> None:
-        await state.set_state(ArchiveStates.waiting_note)
-        if isinstance(callback.message, Message):
-            await callback.message.answer("Отправьте текст записи для сохранения в ваш архив:")
-        await callback.answer()
-
-    @router.message(ArchiveStates.waiting_note)
-    async def process_arch_note(message: Message, state: FSMContext) -> None:
-        assert message.from_user is not None
-        text = (message.text or "").strip()
-        if not text:
-            await message.answer("Отправьте непустой текст.")
-            return
-        await db.execute(
-            "INSERT INTO archives (user_id, source, content, created_at) VALUES (?, 'manual', ?, ?)",
-            (message.from_user.id, text[:4000], iso_now()),
-        )
-        await state.clear()
-        await message.answer("✅ Запись сохранена в архив.", reply_markup=main_menu_keyboard(message.from_user.id))
-
-    @router.callback_query(F.data == "arch_clear")
-    async def cb_arch_clear(callback: CallbackQuery) -> None:
-        await db.execute("DELETE FROM archives WHERE user_id = ?", (callback.from_user.id,))
-        if isinstance(callback.message, Message):
-            await callback.message.answer("🗑 Архив очищен.")
-        await callback.answer()
-
-    # 5. АДМИН-ПАНЕЛЬ (строго ADMIN_ID = 8186302179)
-    @router.message(F.text == "👑 Админ-панель")
-    async def menu_admin(message: Message) -> None:
-        assert message.from_user is not None
-        if not is_admin(message.from_user.id):
-            await message.answer("⛔ Доступ запрещён.")
-            return
-        await message.answer("👑 <b>Админ-панель</b>", reply_markup=admin_menu_keyboard())
-
-    async def admin_guard_cb(callback: CallbackQuery) -> bool:
-        if not is_admin(callback.from_user.id):
-            await callback.answer("⛔ Доступ запрещён", show_alert=True)
-            return False
-        return True
-
-    @router.callback_query(F.data.startswith("adm_grant_"))
-    async def cb_adm_grant(callback: CallbackQuery, state: FSMContext) -> None:
-        if not await admin_guard_cb(callback):
-            return
-        assert callback.data is not None
-        mode = callback.data.removeprefix("adm_grant_")
-        if mode == "custom":
-            await state.set_state(AdminStates.waiting_grant_custom)
-            if isinstance(callback.message, Message):
-                await callback.message.answer("Введите: <code>USER_ID ДНИ</code> (например: <code>123456789 45</code>)")
-            await callback.answer()
-            return
-        await state.update_data(grant_mode=mode)
-        await state.set_state(AdminStates.waiting_grant_custom)
-        if isinstance(callback.message, Message):
-            await callback.message.answer("Введите <code>USER_ID</code> получателя подписки:")
-        await callback.answer()
-
-    @router.message(AdminStates.waiting_grant_custom)
-    async def process_adm_grant(message: Message, state: FSMContext) -> None:
-        assert message.from_user is not None
-        if not is_admin(message.from_user.id):
-            return
-        data = await state.get_data()
-        mode = data.get("grant_mode", "custom")
-        parts = (message.text or "").strip().split()
-        try:
-            if mode == "custom":
-                if len(parts) != 2:
-                    raise ValueError
-                target_id, days = int(parts[0]), int(parts[1])
-                if days <= 0:
-                    raise ValueError
-                row = await grant_subscription(db, target_id, days=days, lifetime=False, sub_type="paid")
-            elif mode == "life":
-                target_id = int(parts[0])
-                row = await grant_subscription(db, target_id, days=None, lifetime=True, sub_type="lifetime")
-            else:
-                days = int(mode)
-                target_id = int(parts[0])
-                row = await grant_subscription(db, target_id, days=days, lifetime=False, sub_type="paid")
-        except Exception:
-            await message.answer("❌ Неверный формат. Повторите ввод.")
-            return
-        await state.clear()
-        await message.answer(
-            f"✅ Подписка выдана пользователю <code>{target_id}</code>. До: {format_dt(row['subscription_until']) if not row['is_lifetime'] else 'Бессрочно'}.",
-            reply_markup=admin_menu_keyboard(),
-        )
-
-    @router.callback_query(F.data == "adm_revoke")
-    async def cb_adm_revoke(callback: CallbackQuery, state: FSMContext) -> None:
-        if not await admin_guard_cb(callback):
-            return
-        await state.set_state(AdminStates.waiting_revoke_id)
-        if isinstance(callback.message, Message):
-            await callback.message.answer("Введите <code>USER_ID</code> для отзыва подписки:")
-        await callback.answer()
-
-    @router.message(AdminStates.waiting_revoke_id)
-    async def process_adm_revoke(message: Message, state: FSMContext) -> None:
-        assert message.from_user is not None
-        if not is_admin(message.from_user.id):
-            return
-        try:
-            target_id = int((message.text or "").strip())
-        except ValueError:
-            await message.answer("❌ Укажите числовой USER_ID.")
-            return
-        await db.execute(
-            "UPDATE users SET is_lifetime = 0, subscription_until = NULL, subscription_type = 'none', updated_at = ? WHERE user_id = ?",
-            (iso_now(), target_id),
-        )
-        await state.clear()
-        await message.answer(f"🗑 Подписка у <code>{target_id}</code> отозвана.", reply_markup=admin_menu_keyboard())
-
-    @router.callback_query(F.data == "adm_active")
-    async def cb_adm_active(callback: CallbackQuery) -> None:
-        if not await admin_guard_cb(callback):
-            return
-        rows = await db.fetchall("SELECT * FROM users")
-        active = [r for r in rows if get_subscription_info(r)["active"]]
-        if isinstance(callback.message, Message):
-            if not active:
-                await callback.message.answer("Активных подписок нет.")
-            else:
-                lines = [f"📋 <b>Активные подписки ({len(active)}):</b>"]
-                for r in active[:30]:
-                    info = get_subscription_info(r)
-                    lines.append(f"• <code>{r['user_id']}</code> (@{r['username'] or '—'}) — {info['until_text']}")
-                await callback.message.answer("\n".join(lines))
-        await callback.answer()
-
-    @router.callback_query(F.data == "adm_users")
-    async def cb_adm_users(callback: CallbackQuery) -> None:
-        if not await admin_guard_cb(callback):
-            return
-        rows = await db.fetchall("SELECT user_id, username, is_banned FROM users ORDER BY updated_at DESC LIMIT 30")
-        lines = [f"👥 <b>Пользователи (последние {len(rows)}):</b>"]
-        for r in rows:
-            ban_mark = " 🚫" if r["is_banned"] else ""
-            lines.append(f"• <code>{r['user_id']}</code> @{r['username'] or '—'}{ban_mark}")
-        if isinstance(callback.message, Message):
-            await callback.message.answer("\n".join(lines))
-        await callback.answer()
-
-    @router.callback_query(F.data == "adm_stats")
-    async def cb_adm_stats(callback: CallbackQuery) -> None:
-        if not await admin_guard_cb(callback):
-            return
-        rows = await db.fetchall("SELECT * FROM users")
-        total_users = len(rows)
-        banned = sum(1 for r in rows if r["is_banned"])
-        active_rows = [r for r in rows if get_subscription_info(r)["active"]]
-        trial_cnt = sum(1 for r in active_rows if r["subscription_type"] == "trial")
-        paid_cnt = sum(1 for r in active_rows if r["subscription_type"] in ("paid", "lifetime"))
-        pay_row = await db.fetchone("SELECT COUNT(*) AS cnt, COALESCE(SUM(amount_stars), 0) AS total FROM payments")
-        if isinstance(callback.message, Message) and pay_row:
-            await callback.message.answer(
-                "📊 <b>Статистика</b>\n\n"
-                f"• Всего пользователей: {total_users}\n"
-                f"• Заблокировано: {banned}\n"
-                f"• Активных подписок: {len(active_rows)}\n"
-                f"• Пробных активных: {trial_cnt}\n"
-                f"• Платных/бессрочных активных: {paid_cnt}\n"
-                f"• Оплат: {pay_row['cnt']} (на {pay_row['total']} Stars)"
-            )
-        await callback.answer()
-
-    @router.callback_query(F.data == "adm_broadcast")
-    async def cb_adm_broadcast(callback: CallbackQuery, state: FSMContext) -> None:
-        if not await admin_guard_cb(callback):
-            return
-        await state.set_state(AdminStates.waiting_broadcast)
-        if isinstance(callback.message, Message):
-            await callback.message.answer("Введите текст массовой рассылки:")
-        await callback.answer()
-
-    @router.message(AdminStates.waiting_broadcast)
-    async def process_adm_broadcast(message: Message, state: FSMContext, bot: Bot) -> None:
-        assert message.from_user is not None
-        if not is_admin(message.from_user.id):
-            return
-        text = (message.text or "").strip()
-        await state.clear()
-        rows = await db.fetchall("SELECT user_id FROM users WHERE is_banned = 0")
-        sent = 0
-        failed = 0
-        for r in rows:
-            try:
-                await bot.send_message(chat_id=int(r["user_id"]), text=text)
-                sent += 1
-                await asyncio.sleep(0.05)
-            except Exception:
-                failed += 1
-        await message.answer(f"📣 Рассылка завершена. Доставлено: {sent}, ошибок: {failed}.", reply_markup=admin_menu_keyboard())
-
-    @router.callback_query(F.data == "adm_ban")
-    async def cb_adm_ban(callback: CallbackQuery, state: FSMContext) -> None:
-        if not await admin_guard_cb(callback):
-            return
-        await state.set_state(AdminStates.waiting_ban_id)
-        if isinstance(callback.message, Message):
-            await callback.message.answer("Введите <code>USER_ID</code> для блокировки:")
-        await callback.answer()
-
-    @router.message(AdminStates.waiting_ban_id)
-    async def process_adm_ban(message: Message, state: FSMContext) -> None:
-        if not message.from_user or not is_admin(message.from_user.id):
-            return
-        try:
-            target_id = int((message.text or "").strip())
-        except ValueError:
-            await message.answer("❌ Неверный ID.")
-            return
-        await db.execute("UPDATE users SET is_banned = 1, updated_at = ? WHERE user_id = ?", (iso_now(), target_id))
-        await state.clear()
-        await message.answer(f"🚫 Пользователь <code>{target_id}</code> заблокирован.", reply_markup=admin_menu_keyboard())
-
-    @router.callback_query(F.data == "adm_unban")
-    async def cb_adm_unban(callback: CallbackQuery, state: FSMContext) -> None:
-        if not await admin_guard_cb(callback):
-            return
-        await state.set_state(AdminStates.waiting_unban_id)
-        if isinstance(callback.message, Message):
-            await callback.message.answer("Введите <code>USER_ID</code> для разблокировки:")
-        await callback.answer()
-
-    @router.message(AdminStates.waiting_unban_id)
-    async def process_adm_unban(message: Message, state: FSMContext) -> None:
-        if not message.from_user or not is_admin(message.from_user.id):
-            return
-        try:
-            target_id = int((message.text or "").strip())
-        except ValueError:
-            await message.answer("❌ Неверный ID.")
-            return
-        await db.execute("UPDATE users SET is_banned = 0, updated_at = ? WHERE user_id = ?", (iso_now(), target_id))
-        await state.clear()
-        await message.answer(f"✅ Пользователь <code>{target_id}</code> разблокирован.", reply_markup=admin_menu_keyboard())
-
-    @router.callback_query(F.data == "adm_stars_balance")
-    async def cb_adm_stars(callback: CallbackQuery, bot: Bot) -> None:
-        if not await admin_guard_cb(callback):
-            return
-        total_from_db = await db.fetchone("SELECT COALESCE(SUM(amount_stars), 0) AS s FROM payments")
-        db_sum = int(total_from_db["s"]) if total_from_db else 0
-        try:
-            txs = await bot.get_star_transactions(limit=20)
-            tx_count = len(getattr(txs, "transactions", []) or [])
-            api_note = f"Записей в getStarTransactions (последние 20): {tx_count}"
-        except Exception as exc:
-            api_note = f"getStarTransactions недоступен/ошибка: {exc}"
-        if isinstance(callback.message, Message):
-            await callback.message.answer(
-                f"⭐️ <b>Баланс / транзакции Stars</b>\n\n"
-                f"• Учтено в БД бота: {db_sum} Stars\n"
-                f"• {api_note}"
-            )
-        await callback.answer()
-
-    @router.callback_query(F.data == "adm_payments")
-    async def cb_adm_payments(callback: CallbackQuery) -> None:
-        if not await admin_guard_cb(callback):
-            return
-        rows = await db.fetchall("SELECT * FROM payments ORDER BY id DESC LIMIT 15")
-        if isinstance(callback.message, Message):
-            if not rows:
-                await callback.message.answer("История платежей пуста.")
-            else:
-                lines = ["🧾 <b>Последние платежи:</b>"]
-                for r in rows:
-                    lines.append(
-                        f"• <code>{r['user_id']}</code> (@{r['username'] or '—'}) — {r['amount_stars']} Stars "
-                        f"({r['payment_type']}, <code>{r['telegram_payment_charge_id'][:14]}…</code>)"
-                    )
-                await callback.message.answer("\n".join(lines))
-        await callback.answer()
-
-    return router
-
-
-async def main() -> None:
-    bot_token = os.getenv("BOT_TOKEN", "").strip()
-    if not bot_token:
-        raise RuntimeError("Не задана переменная окружения BOT_TOKEN")
-
-    data_dir = os.getenv("DATA_DIR", "./data").strip()
-    db_path = os.path.join(data_dir, "bot.db")
-    db = Database(db_path)
-
-    bot = Bot(
-        token=bot_token,
-        default=DefaultBotProperties(parse_mode=ParseMode.HTML),
-    )
-    dp = Dispatcher()
-    dp.include_router(build_router(db))
-
-    watcher_task = asyncio.create_task(subscription_watcher_loop(bot, db))
+async def process(update):
+    if one("SELECT 1 FROM processed WHERE id=?", update.update_id):
+        return
     try:
-        allowed = dp.resolve_used_update_types()
-        logger.info("Starting polling with DB at %s; allowed_updates=%s", db_path, allowed)
-        await dp.start_polling(
-            bot,
-            allowed_updates=allowed,
+        await dp.feed_update(bot, update)
+    except (
+        TelegramForbiddenError,
+        TelegramBadRequest,
+        TelegramNetworkError,
+        TelegramServerError,
+        TelegramRetryAfter,
+    ) as e:
+        logging.warning(
+            "Ошибка Telegram %s, событие %s", type(e).__name__, update.update_id
         )
-    finally:
-        watcher_task.cancel()
-        await asyncio.gather(watcher_task, return_exceptions=True)
-        await bot.session.close()
+        m = update.message or (
+            update.callback_query.message if update.callback_query else None
+        )
+        if m and m.chat.type == "private":
+            with db:
+                queue(
+                    m.chat.id,
+                    "Telegram не подтвердил действие. Проверьте состояние перед повтором. При проблемах /paysupport.",
+                )
+    with db:
+        sql("INSERT OR IGNORE INTO processed VALUES(?,?)", (update.update_id, now()))
+
+
+async def poll():
+    # Подтверждение Telegram только после обработки. Один потребитель сохраняет порядок событий.
+    offset = None
+    while True:
+        try:
+            batch = await bot.get_updates(
+                offset=offset,
+                timeout=25,
+                allowed_updates=dp.resolve_used_update_types(),
+                request_timeout=35,
+            )
+            for update in batch:
+                await process(update)
+                offset = update.update_id + 1
+        except (TelegramNetworkError, TelegramServerError, TelegramRetryAfter) as e:
+            await asyncio.sleep(getattr(e, "retry_after", 3))
+
+
+async def main():
+    global bot, handle
+    logging.basicConfig(level=logging.WARNING)
+    if not os.getenv("BOT_TOKEN"):
+        raise SystemExit("Укажите BOT_TOKEN")
+    async with Bot(os.environ["BOT_TOKEN"]) as bot:
+        me = await bot.get_me()
+        handle = me.username
+        existing = one("SELECT v FROM meta WHERE k='bot'")
+        if existing and existing[0] != str(me.id):
+            raise SystemExit("База принадлежит другому боту.")
+        with db:
+            sql("INSERT OR IGNORE INTO meta VALUES('bot',?)", (str(me.id),))
+        await bot.delete_webhook(drop_pending_updates=False)
+        async with asyncio.TaskGroup() as group:
+            for work in (notifications, cleanup, poll):
+                group.create_task(work())
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    finally:
+        db.close()
+

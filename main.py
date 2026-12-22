@@ -1,8 +1,8 @@
 """Telegram Business. Python 3.12+, один процесс на базу данных.
 
-Render → Background Worker, один экземпляр с постоянным диском /var/data.
+Render → Web Service, один экземпляр с постоянным диском /var/data.
 Build Command: pip install -r requirements.txt
-Start Command: python bot.py
+Start Command: python main.py
 BOT_TOKEN — секрет из @BotFather. DATA_DIR=/var/data
 Включите Business Mode в @BotFather. Администратор должен отправить /start.
 База business.sqlite3 создаётся автоматически. Не публикуйте её и токен.
@@ -19,6 +19,7 @@ from html import escape
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from aiohttp import web
 from aiogram import Bot, Dispatcher, F
 from aiogram.types import (
     InlineKeyboardButton as Button,
@@ -29,6 +30,7 @@ from aiogram.types import (
     Message,
 )
 from aiogram.exceptions import (
+    TelegramConflictError,
     TelegramBadRequest,
     TelegramForbiddenError,
     TelegramRetryAfter,
@@ -1468,8 +1470,34 @@ async def poll():
             for update in batch:
                 await process(update)
                 offset = update.update_id + 1
+        except TelegramConflictError:
+            logging.warning("Другой процесс получает обновления. Оставьте один экземпляр бота.")
+            await asyncio.sleep(10)
         except (TelegramNetworkError, TelegramServerError, TelegramRetryAfter) as e:
             await asyncio.sleep(getattr(e, "retry_after", 3))
+
+
+async def health(request):
+    return web.Response(text="OK", headers={"Cache-Control": "no-store"})
+
+
+async def run_service():
+    port = int(os.getenv("PORT") or "10000")
+    if not 1 <= port <= 65535:
+        raise SystemExit("Проверьте значение PORT")
+    app = web.Application()
+    app.router.add_get("/", health)
+    app.router.add_get("/health", health)
+    runner = web.AppRunner(app, access_log=None)
+    await runner.setup()
+    try:
+        await web.TCPSite(runner, "0.0.0.0", port).start()
+        print(f"HTTP запущен на 0.0.0.0:{port}. Запускаю Telegram polling.", flush=True)
+        async with asyncio.TaskGroup() as group:
+            for work in (notifications, cleanup, poll):
+                group.create_task(work())
+    finally:
+        await runner.cleanup()
 
 
 async def main():
@@ -1477,7 +1505,7 @@ async def main():
     logging.basicConfig(level=logging.WARNING)
     if not os.getenv("BOT_TOKEN"):
         raise SystemExit("Укажите BOT_TOKEN")
-    async with Bot(os.environ["BOT_TOKEN"]) as bot:
+    async with Bot(os.environ["BOT_TOKEN"].strip()) as bot:
         me = await bot.get_me()
         handle = me.username
         existing = one("SELECT v FROM meta WHERE k='bot'")
@@ -1486,9 +1514,7 @@ async def main():
         with db:
             sql("INSERT OR IGNORE INTO meta VALUES('bot',?)", (str(me.id),))
         await bot.delete_webhook(drop_pending_updates=False)
-        async with asyncio.TaskGroup() as group:
-            for work in (notifications, cleanup, poll):
-                group.create_task(work())
+        await run_service()
 
 
 if __name__ == "__main__":
@@ -1496,4 +1522,3 @@ if __name__ == "__main__":
         asyncio.run(main())
     finally:
         db.close()
-

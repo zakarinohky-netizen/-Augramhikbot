@@ -84,7 +84,9 @@ class ArchiveStates(StatesGroup):
 
 class Database:
     def __init__(self, db_path: str) -> None:
-        os.makedirs(os.path.dirname(db_path), exist_ok=True)
+        parent = os.path.dirname(db_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
         self.db_path = db_path
         self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
@@ -394,7 +396,6 @@ async def grant_subscription(
             """,
             (new_until, sub_type, now.isoformat(), user_id),
         )
-        # Сбрасываем ключи уведомлений об истечении для нового цикла
         for k in (
             f"trial_24h_{new_until[:10]}",
             f"trial_ended_{new_until[:10]}",
@@ -519,7 +520,7 @@ def build_router(db: Database) -> Router:
         username = message.from_user.username
         full_name = message.from_user.full_name
 
-        user = await db.ensure_user(user_id, username, full_name)
+        await db.ensure_user(user_id, username, full_name)
         prev_payments = await db.fetchone(
             "SELECT COUNT(*) AS cnt FROM payments WHERE user_id = ?", (user_id,)
         )
@@ -590,12 +591,21 @@ def build_router(db: Database) -> Router:
     # 2. TELEGRAM BUSINESS
     @router.business_connection()
     async def on_business_connection(conn: BusinessConnection) -> None:
+        logger.info(
+            "BIZ_CONN id=%s user_id=%s enabled=%s can_reply=%s",
+            conn.id,
+            conn.user.id,
+            conn.is_enabled,
+            conn.can_reply,
+        )
+        await db.ensure_user(conn.user.id, conn.user.username, conn.user.full_name)
         await db.execute(
             """
             INSERT INTO business_connections (
                 business_connection_id, user_id, user_chat_id, can_reply, is_enabled, updated_at
             ) VALUES (?, ?, ?, ?, ?, ?)
             ON CONFLICT(business_connection_id) DO UPDATE SET
+                user_id = excluded.user_id,
                 user_chat_id = excluded.user_chat_id,
                 can_reply = excluded.can_reply,
                 is_enabled = excluded.is_enabled,
@@ -614,6 +624,7 @@ def build_router(db: Database) -> Router:
     @router.business_message()
     async def on_business_message(message: Message) -> None:
         conn_id = message.business_connection_id
+        logger.info("BIZ_MSG conn_id=%s chat_id=%s msg_id=%s", conn_id, message.chat.id, message.message_id)
         if not conn_id:
             return
         conn = await db.fetchone(
@@ -621,12 +632,18 @@ def build_router(db: Database) -> Router:
             (conn_id,),
         )
         if not conn or not conn["is_enabled"]:
+            logger.warning("BIZ_MSG skipped: connection missing or disabled (%s)", conn_id)
             return
         owner_id = int(conn["user_id"])
         owner = await db.ensure_user(owner_id)
-        if not owner["history_consent"]:
+        if owner["is_banned"]:
             return
-        content = message.text or message.caption or "[медиасообщение]"
+        if not owner["history_consent"]:
+            logger.info("BIZ_MSG skipped: history_consent=0 for owner_id=%s", owner_id)
+            return
+        sender = message.from_user.username or message.from_user.full_name if message.from_user else "unknown"
+        body = message.text or message.caption or f"[{message.content_type}]"
+        content = f"chat={message.chat.id} from={sender}: {body}"
         await db.execute(
             "INSERT INTO archives (user_id, source, content, created_at) VALUES (?, 'business', ?, ?)",
             (owner_id, content[:4000], iso_now()),
@@ -767,7 +784,8 @@ def build_router(db: Database) -> Router:
     @router.callback_query(F.data == "back_main")
     async def cb_back_main(callback: CallbackQuery, state: FSMContext) -> None:
         await state.clear()
-        await callback.message.answer("Главное меню:", reply_markup=main_menu_keyboard(callback.from_user.id))
+        if isinstance(callback.message, Message):
+            await callback.message.answer("Главное меню:", reply_markup=main_menu_keyboard(callback.from_user.id))
         await callback.answer()
 
     @router.callback_query(F.data == "sub_buy_stars")
@@ -776,7 +794,8 @@ def build_router(db: Database) -> Router:
         if user["is_banned"]:
             await callback.answer("Аккаунт заблокирован", show_alert=True)
             return
-        await send_subscription_invoice(bot, callback.message.chat.id, callback.from_user.id, is_renewal=False)
+        if isinstance(callback.message, Message):
+            await send_subscription_invoice(bot, callback.message.chat.id, callback.from_user.id, is_renewal=False)
         await callback.answer()
 
     @router.callback_query(F.data == "sub_start_trial")
@@ -803,13 +822,15 @@ def build_router(db: Database) -> Router:
             ),
         )
         text, kb = await render_subscription_menu(user_id)
-        await callback.message.edit_text(text, reply_markup=kb)
+        if isinstance(callback.message, Message):
+            await callback.message.edit_text(text, reply_markup=kb)
         await callback.answer("Пробный период активирован")
 
     @router.callback_query(F.data == "sub_check")
     async def cb_sub_check(callback: CallbackQuery) -> None:
         text, kb = await render_subscription_menu(callback.from_user.id)
-        await callback.message.edit_text(text, reply_markup=kb)
+        if isinstance(callback.message, Message):
+            await callback.message.edit_text(text, reply_markup=kb)
         await callback.answer("Статус обновлён")
 
     @router.callback_query(F.data == "sub_autorenew_off")
@@ -824,7 +845,8 @@ def build_router(db: Database) -> Router:
             "⏸ Автоматическое продление подписки отключено.",
         )
         text, kb = await render_subscription_menu(user_id)
-        await callback.message.edit_text(text, reply_markup=kb)
+        if isinstance(callback.message, Message):
+            await callback.message.edit_text(text, reply_markup=kb)
         await callback.answer("Автопродление отключено")
 
     @router.callback_query(F.data == "sub_autorenew_on")
@@ -832,7 +854,8 @@ def build_router(db: Database) -> Router:
         user_id = callback.from_user.id
         await db.execute("UPDATE users SET auto_renew = 1, updated_at = ? WHERE user_id = ?", (iso_now(), user_id))
         text, kb = await render_subscription_menu(user_id)
-        await callback.message.edit_text(text, reply_markup=kb)
+        if isinstance(callback.message, Message):
+            await callback.message.edit_text(text, reply_markup=kb)
         await callback.answer("Автопродление включено")
 
     @router.callback_query(F.data == "biz_toggle_consent")
@@ -841,15 +864,17 @@ def build_router(db: Database) -> Router:
         user = await db.ensure_user(user_id)
         new_val = 0 if user["history_consent"] else 1
         await db.execute("UPDATE users SET history_consent = ?, updated_at = ? WHERE user_id = ?", (new_val, iso_now(), user_id))
-        await callback.message.answer(
-            "✅ Согласие на сохранение истории включено." if new_val else "🚫 Согласие на сохранение истории отозвано."
-        )
+        if isinstance(callback.message, Message):
+            await callback.message.answer(
+                "✅ Согласие на сохранение истории включено." if new_val else "🚫 Согласие на сохранение истории отозвано."
+            )
         await callback.answer()
 
     @router.callback_query(F.data == "arch_add")
     async def cb_arch_add(callback: CallbackQuery, state: FSMContext) -> None:
         await state.set_state(ArchiveStates.waiting_note)
-        await callback.message.answer("Отправьте текст записи для сохранения в ваш архив:")
+        if isinstance(callback.message, Message):
+            await callback.message.answer("Отправьте текст записи для сохранения в ваш архив:")
         await callback.answer()
 
     @router.message(ArchiveStates.waiting_note)
@@ -869,7 +894,8 @@ def build_router(db: Database) -> Router:
     @router.callback_query(F.data == "arch_clear")
     async def cb_arch_clear(callback: CallbackQuery) -> None:
         await db.execute("DELETE FROM archives WHERE user_id = ?", (callback.from_user.id,))
-        await callback.message.answer("🗑 Архив очищен.")
+        if isinstance(callback.message, Message):
+            await callback.message.answer("🗑 Архив очищен.")
         await callback.answer()
 
     # 5. АДМИН-ПАНЕЛЬ (строго ADMIN_ID = 8186302179)
@@ -891,15 +917,18 @@ def build_router(db: Database) -> Router:
     async def cb_adm_grant(callback: CallbackQuery, state: FSMContext) -> None:
         if not await admin_guard_cb(callback):
             return
+        assert callback.data is not None
         mode = callback.data.removeprefix("adm_grant_")
         if mode == "custom":
             await state.set_state(AdminStates.waiting_grant_custom)
-            await callback.message.answer("Введите: <code>USER_ID ДНИ</code> (например: <code>123456789 45</code>)")
+            if isinstance(callback.message, Message):
+                await callback.message.answer("Введите: <code>USER_ID ДНИ</code> (например: <code>123456789 45</code>)")
             await callback.answer()
             return
         await state.update_data(grant_mode=mode)
         await state.set_state(AdminStates.waiting_grant_custom)
-        await callback.message.answer("Введите <code>USER_ID</code> получателя подписки:")
+        if isinstance(callback.message, Message):
+            await callback.message.answer("Введите <code>USER_ID</code> получателя подписки:")
         await callback.answer()
 
     @router.message(AdminStates.waiting_grant_custom)
@@ -939,7 +968,8 @@ def build_router(db: Database) -> Router:
         if not await admin_guard_cb(callback):
             return
         await state.set_state(AdminStates.waiting_revoke_id)
-        await callback.message.answer("Введите <code>USER_ID</code> для отзыва подписки:")
+        if isinstance(callback.message, Message):
+            await callback.message.answer("Введите <code>USER_ID</code> для отзыва подписки:")
         await callback.answer()
 
     @router.message(AdminStates.waiting_revoke_id)
@@ -965,15 +995,15 @@ def build_router(db: Database) -> Router:
             return
         rows = await db.fetchall("SELECT * FROM users")
         active = [r for r in rows if get_subscription_info(r)["active"]]
-        if not active:
-            await callback.message.answer("Активных подписок нет.")
-            await callback.answer()
-            return
-        lines = [f"📋 <b>Активные подписки ({len(active)}):</b>"]
-        for r in active[:30]:
-            info = get_subscription_info(r)
-            lines.append(f"• <code>{r['user_id']}</code> (@{r['username'] or '—'}) — {info['until_text']}")
-        await callback.message.answer("\n".join(lines))
+        if isinstance(callback.message, Message):
+            if not active:
+                await callback.message.answer("Активных подписок нет.")
+            else:
+                lines = [f"📋 <b>Активные подписки ({len(active)}):</b>"]
+                for r in active[:30]:
+                    info = get_subscription_info(r)
+                    lines.append(f"• <code>{r['user_id']}</code> (@{r['username'] or '—'}) — {info['until_text']}")
+                await callback.message.answer("\n".join(lines))
         await callback.answer()
 
     @router.callback_query(F.data == "adm_users")
@@ -985,7 +1015,8 @@ def build_router(db: Database) -> Router:
         for r in rows:
             ban_mark = " 🚫" if r["is_banned"] else ""
             lines.append(f"• <code>{r['user_id']}</code> @{r['username'] or '—'}{ban_mark}")
-        await callback.message.answer("\n".join(lines))
+        if isinstance(callback.message, Message):
+            await callback.message.answer("\n".join(lines))
         await callback.answer()
 
     @router.callback_query(F.data == "adm_stats")
@@ -999,15 +1030,16 @@ def build_router(db: Database) -> Router:
         trial_cnt = sum(1 for r in active_rows if r["subscription_type"] == "trial")
         paid_cnt = sum(1 for r in active_rows if r["subscription_type"] in ("paid", "lifetime"))
         pay_row = await db.fetchone("SELECT COUNT(*) AS cnt, COALESCE(SUM(amount_stars), 0) AS total FROM payments")
-        await callback.message.answer(
-            "📊 <b>Статистика</b>\n\n"
-            f"• Всего пользователей: {total_users}\n"
-            f"• Заблокировано: {banned}\n"
-            f"• Активных подписок: {len(active_rows)}\n"
-            f"• Пробных активных: {trial_cnt}\n"
-            f"• Платных/бессрочных активных: {paid_cnt}\n"
-            f"• Оплат: {pay_row['cnt']} (на {pay_row['total']} Stars)"
-        )
+        if isinstance(callback.message, Message) and pay_row:
+            await callback.message.answer(
+                "📊 <b>Статистика</b>\n\n"
+                f"• Всего пользователей: {total_users}\n"
+                f"• Заблокировано: {banned}\n"
+                f"• Активных подписок: {len(active_rows)}\n"
+                f"• Пробных активных: {trial_cnt}\n"
+                f"• Платных/бессрочных активных: {paid_cnt}\n"
+                f"• Оплат: {pay_row['cnt']} (на {pay_row['total']} Stars)"
+            )
         await callback.answer()
 
     @router.callback_query(F.data == "adm_broadcast")
@@ -1015,7 +1047,8 @@ def build_router(db: Database) -> Router:
         if not await admin_guard_cb(callback):
             return
         await state.set_state(AdminStates.waiting_broadcast)
-        await callback.message.answer("Введите текст массовой рассылки:")
+        if isinstance(callback.message, Message):
+            await callback.message.answer("Введите текст массовой рассылки:")
         await callback.answer()
 
     @router.message(AdminStates.waiting_broadcast)
@@ -1042,12 +1075,13 @@ def build_router(db: Database) -> Router:
         if not await admin_guard_cb(callback):
             return
         await state.set_state(AdminStates.waiting_ban_id)
-        await callback.message.answer("Введите <code>USER_ID</code> для блокировки:")
+        if isinstance(callback.message, Message):
+            await callback.message.answer("Введите <code>USER_ID</code> для блокировки:")
         await callback.answer()
 
     @router.message(AdminStates.waiting_ban_id)
     async def process_adm_ban(message: Message, state: FSMContext) -> None:
-        if not is_admin(message.from_user.id):
+        if not message.from_user or not is_admin(message.from_user.id):
             return
         try:
             target_id = int((message.text or "").strip())
@@ -1063,12 +1097,13 @@ def build_router(db: Database) -> Router:
         if not await admin_guard_cb(callback):
             return
         await state.set_state(AdminStates.waiting_unban_id)
-        await callback.message.answer("Введите <code>USER_ID</code> для разблокировки:")
+        if isinstance(callback.message, Message):
+            await callback.message.answer("Введите <code>USER_ID</code> для разблокировки:")
         await callback.answer()
 
     @router.message(AdminStates.waiting_unban_id)
     async def process_adm_unban(message: Message, state: FSMContext) -> None:
-        if not is_admin(message.from_user.id):
+        if not message.from_user or not is_admin(message.from_user.id):
             return
         try:
             target_id = int((message.text or "").strip())
@@ -1083,7 +1118,6 @@ def build_router(db: Database) -> Router:
     async def cb_adm_stars(callback: CallbackQuery, bot: Bot) -> None:
         if not await admin_guard_cb(callback):
             return
-        api_note = ""
         total_from_db = await db.fetchone("SELECT COALESCE(SUM(amount_stars), 0) AS s FROM payments")
         db_sum = int(total_from_db["s"]) if total_from_db else 0
         try:
@@ -1092,11 +1126,12 @@ def build_router(db: Database) -> Router:
             api_note = f"Записей в getStarTransactions (последние 20): {tx_count}"
         except Exception as exc:
             api_note = f"getStarTransactions недоступен/ошибка: {exc}"
-        await callback.message.answer(
-            f"⭐️ <b>Баланс / транзакции Stars</b>\n\n"
-            f"• Учтено в БД бота: {db_sum} Stars\n"
-            f"• {api_note}"
-        )
+        if isinstance(callback.message, Message):
+            await callback.message.answer(
+                f"⭐️ <b>Баланс / транзакции Stars</b>\n\n"
+                f"• Учтено в БД бота: {db_sum} Stars\n"
+                f"• {api_note}"
+            )
         await callback.answer()
 
     @router.callback_query(F.data == "adm_payments")
@@ -1104,17 +1139,17 @@ def build_router(db: Database) -> Router:
         if not await admin_guard_cb(callback):
             return
         rows = await db.fetchall("SELECT * FROM payments ORDER BY id DESC LIMIT 15")
-        if not rows:
-            await callback.message.answer("История платежей пуста.")
-            await callback.answer()
-            return
-        lines = ["🧾 <b>Последние платежи:</b>"]
-        for r in rows:
-            lines.append(
-                f"• <code>{r['user_id']}</code> (@{r['username'] or '—'}) — {r['amount_stars']} Stars "
-                f"({r['payment_type']}, <code>{r['telegram_payment_charge_id'][:14]}…</code>)"
-            )
-        await callback.message.answer("\n".join(lines))
+        if isinstance(callback.message, Message):
+            if not rows:
+                await callback.message.answer("История платежей пуста.")
+            else:
+                lines = ["🧾 <b>Последние платежи:</b>"]
+                for r in rows:
+                    lines.append(
+                        f"• <code>{r['user_id']}</code> (@{r['username'] or '—'}) — {r['amount_stars']} Stars "
+                        f"({r['payment_type']}, <code>{r['telegram_payment_charge_id'][:14]}…</code>)"
+                    )
+                await callback.message.answer("\n".join(lines))
         await callback.answer()
 
     return router
@@ -1138,10 +1173,11 @@ async def main() -> None:
 
     watcher_task = asyncio.create_task(subscription_watcher_loop(bot, db))
     try:
-        logger.info("Starting polling with DB at %s", db_path)
+        allowed = dp.resolve_used_update_types()
+        logger.info("Starting polling with DB at %s; allowed_updates=%s", db_path, allowed)
         await dp.start_polling(
             bot,
-            allowed_updates=dp.resolve_used_update_types(),
+            allowed_updates=allowed,
         )
     finally:
         watcher_task.cancel()
